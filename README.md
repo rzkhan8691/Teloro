@@ -57,6 +57,18 @@ TELORO_LICENSE_PUB=$(cat keys/license.pub) TELORO_DB_URL=postgres://teloro@local
 # or a one-time password printed to the log). Set TELORO_SECURE_COOKIE=0 for local http.
 ```
 
+Viewing the console:
+
+```sh
+# 1. Clickable preview, no server: one HTML file with a simulated 120-device fleet
+cd console && npm ci && npm run build:preview    # open console/dist-preview/index.html
+# 2. Real console against the full server
+npm run build                                    # then start teloro-server with
+TELORO_CONSOLE_DIR=$PWD/dist TELORO_SECURE_COOKIE=0 TELORO_ADMIN_EMAIL=you@example.com \
+  TELORO_ADMIN_PASSWORD=change-me-please ...      # plus the variables above; open http://localhost:8080
+# 3. Live-reload development: go run ./backend/cmd/teloro-api (demo fleet on :8090), then npm run dev
+```
+
 Firmware SDK tests:
 
 ```sh
