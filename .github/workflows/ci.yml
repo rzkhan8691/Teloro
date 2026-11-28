@@ -14,8 +14,30 @@ jobs:
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race ./...
-  firmware-sdk:
+  firmware:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S firmware/sdk -B build && cmake --build build && ctest --test-dir build --output-on-failure
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.24" }
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev gcc-arm-none-eabi libnewlib-arm-none-eabi
+      - name: Host build and unit tests
+        run: cmake -S firmware -B build && cmake --build build -j && ctest --test-dir build --output-on-failure
+      - name: End-to-end outage test (device -> teloro-ingest)
+        run: firmware/scripts/e2e.sh build
+      - name: Backend signing <-> device OTA verification
+        run: |
+          W=$(mktemp -d)
+          (cd backend && go run ./cmd/teloro-fwsign keygen -out $W/k)
+          head -c 300000 /dev/urandom > $W/app.bin
+          (cd backend && go run ./cmd/teloro-fwsign sign -key $W/k/fw.key -image $W/app.bin -version 2.4.0) > $W/m.json
+          build/ota-verify $W/k/fw.pub.hex $W/m.json $W/app.bin $W
+          printf '\x00' | dd of=$W/app.bin bs=1 seek=1000 conv=notrunc && rm -f $W/boot.state
+          ! build/ota-verify $W/k/fw.pub.hex $W/m.json $W/app.bin $W
+      - name: Cross-compile SDK core for Cortex-M33 (RTL8721DM KM4)
+        run: |
+          for f in firmware/core/src/*.cpp; do
+            arm-none-eabi-g++ -std=c++17 -mcpu=cortex-m33 -mthumb -mfloat-abi=hard -mfpu=fpv5-sp-d16 -Os \
+              -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Ifirmware/core/include -c $f -o /tmp/$(basename $f).o
+          done
+          arm-none-eabi-size /tmp/*.o

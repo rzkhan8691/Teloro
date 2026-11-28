@@ -17,7 +17,8 @@ Plan: [Architecture and Plan](https://claude.ai/artifact/DBbHnV64XDcKSUx6ijZL9o)
 | `backend/internal/license` | Ed25519 activation tokens (5-year device, platform licenses), offline verifiable |
 | `backend/cmd/teloro-ingest` | Ingestion service; devices authenticate with their activation token |
 | `backend/cmd/teloro-license` | Key generation and token issuing CLI |
-| `firmware/sdk` | C++ SDK: flash-backed store-and-forward outbox (host-tested) |
+| `backend/cmd/teloro-fwsign` | Firmware signing key and image signing (ECDSA P-256) |
+| `firmware/` | Device SDK, reference-board port, examples; see [firmware/README.md](firmware/README.md) |
 | `deploy/docker-compose.yml` | Local stack: MQTT broker, NATS, TimescaleDB, InfluxDB, ingest |
 
 ## Quick start
@@ -38,7 +39,8 @@ curl -H "Authorization: Bearer $TOKEN" \
 Firmware SDK tests:
 
 ```sh
-cmake -S firmware/sdk -B build && cmake --build build && ctest --test-dir build
+cmake -S firmware -B build && cmake --build build && ctest --test-dir build
+firmware/scripts/e2e.sh build   # device <-> server with an outage
 ```
 
 ## Status
