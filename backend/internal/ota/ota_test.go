@@ -77,3 +77,44 @@ func TestAllAtOnce(t *testing.T) {
 		t.Fatalf("one-shot wave=%d, want 500", len(w))
 	}
 }
+
+func TestRestoreAfterRestart(t *testing.T) {
+	devs := make([]string, 100)
+	for i := range devs {
+		devs[i] = fmt.Sprintf("d%03d", i)
+	}
+	p := Plan{FirmwareVersion: "2.0.0", CanaryPercent: 10, MaxFailureRate: 0.2}
+	c, _ := New(p, devs)
+	canary := c.NextWave()
+	// Half the canary reported before the crash; only reports are persisted.
+	persisted := map[string]Status{}
+	for _, d := range canary[:5] {
+		c.Report(d, Installed)
+		persisted[d] = Installed
+	}
+	r, err := Restore(p, devs, persisted, Running)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := r.DeviceStatus(canary[7]); s != Notified {
+		t.Fatalf("unreported canary device is %s, want notified", s)
+	}
+	if w := r.NextWave(); w != nil {
+		t.Fatal("next wave released before the canary finished")
+	}
+	for _, d := range canary[5:] {
+		r.Report(d, Installed)
+	}
+	if w := r.NextWave(); len(w) != 90 {
+		t.Fatalf("second wave %d devices, want 90", len(w))
+	}
+	for _, d := range devs[10:] {
+		r.Report(d, Installed)
+	}
+	if r.State() != Completed {
+		t.Fatalf("state %s, want completed", r.State())
+	}
+	if p2, _ := Restore(p, devs, map[string]Status{}, Paused); p2.State() != Paused {
+		t.Fatal("paused state not restored")
+	}
+}

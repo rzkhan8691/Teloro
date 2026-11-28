@@ -15,11 +15,15 @@ Plan: [Architecture and Plan](https://claude.ai/artifact/DBbHnV64XDcKSUx6ijZL9o)
 | `backend/internal/webhook` | Signed (HMAC-SHA256) webhook delivery with retry and backoff |
 | `backend/internal/ota` | OTA campaigns: canary wave, waves, auto-pause on failures, progress |
 | `backend/internal/license` | Ed25519 activation tokens (5-year device, platform licenses), offline verifiable |
-| `backend/cmd/teloro-ingest` | Ingestion service; devices authenticate with their activation token |
+| `backend/internal/pgstore` | PostgreSQL storage: registry, exactly-once batches, monthly-partitioned readings, OTA campaign state |
+| `backend/internal/mqttgw` | Embedded MQTT gateway: activation-token login, per-device topics, ack after the database write |
+| `backend/internal/live` | Feeds the console from real device traffic (rebuilt from PostgreSQL on start) |
+| `backend/cmd/teloro-server` | Production service: MQTT + HTTPS ingest, OTA, console API, backed by PostgreSQL |
+| `backend/cmd/teloro-ingest` | Database-free ingest server for local dev and the HTTP fleet tests |
 | `backend/cmd/teloro-license` | Key generation and token issuing CLI |
 | `backend/cmd/teloro-fwsign` | Firmware signing key and image signing (ECDSA P-256) |
 | `firmware/` | Device SDK, reference-board port, examples; see [firmware/README.md](firmware/README.md) |
-| `deploy/docker-compose.yml` | Local stack: MQTT broker, NATS, TimescaleDB, InfluxDB, ingest |
+| `deploy/docker-compose.yml` | Local stack: PostgreSQL, InfluxDB, teloro-server |
 
 ## Quick start
 
@@ -36,16 +40,27 @@ curl -H "Authorization: Bearer $TOKEN" \
 # -> {"ack":1,"wm":1}
 ```
 
+Full server with MQTT and PostgreSQL:
+
+```sh
+TELORO_LICENSE_PUB=$(cat keys/license.pub) TELORO_DB_URL=postgres://teloro@localhost:5432/teloro ./bin/teloro-server
+# MQTT on :1883 (username = device ID, password = activation token)
+#   publish  teloro/v1/{id}/telemetry   batch JSON, QoS 1
+#   receive  teloro/v1/{id}/ack         {"ack":N} once stored in PostgreSQL
+# HTTP on :8080: /v1/telemetry, /v1/ota/*, console API /api/*
+```
+
 Firmware SDK tests:
 
 ```sh
 cmake -S firmware -B build && cmake --build build && ctest --test-dir build
 firmware/scripts/e2e.sh build   # device <-> server with an outage
+TELORO_TEST_DB=postgres://... firmware/scripts/fleet-mqtt-test.sh build 500 outage   # 500 devices over MQTT, server restart
 ```
 
 ## Status
 
-Phase 1 foundations. Next: MQTT ingestion via the broker and NATS JetStream,
-Postgres-backed dedupe and device registry, persistent outboxes for webhooks
-and InfluxDB, the console (React + TypeScript), and the board ports (RTL8721DM
-reference board, ESP32) with signed A/B OTA.
+Done: firmware SDK with HTTP and MQTT uplinks, signed A/B OTA, 500-device
+simulator, MQTT gateway, PostgreSQL storage, OTA campaigns that survive a
+restart, console. Next: a durable outbox for InfluxDB and webhook fan-out,
+console sign-in and roles, Terraform for AWS, and bring-up on the boards.

@@ -10,6 +10,8 @@
 //   SIM_OTA_CHECK_MS            per-device OTA check period (default 5000)
 //   SIM_BAD_IMAGE_PCT           % of devices on which the new image crashes (default 0)
 //   SIM_VERSION                 running firmware version (default 2.3.1)
+//   SIM_TRANSPORT               http (default) or mqtt for telemetry; OTA always uses HTTPS
+//   SIM_MQTT_PORT               MQTT port (default 1883)
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -27,6 +29,7 @@
 
 #include "posix_port.h"
 #include "teloro/client.h"
+#include "teloro/mqtt.h"
 #include "teloro/ota.h"
 #include "teloro/ota_client.h"
 
@@ -101,9 +104,12 @@ struct Device {
     bool crashed = false;     // currently boot-looping on a bad image
     RamSlots slots;
     posix::PosixSocket sock;
+    posix::PosixSocket mqttSock;
     HttpConfig http{};
+    MqttConfig mqttCfg{};
+    bool useMqtt = false;
     std::unique_ptr<Outbox> outbox;
-    std::unique_ptr<HttpUplink> uplink;
+    std::unique_ptr<Uplink> uplink;
     std::unique_ptr<Client> client;
     RamOtaFlash otaFlash;
     SimBoot boot;
@@ -118,7 +124,10 @@ struct Device {
     void boot_(Shared& sh) {
         if (client) accumulate();
         outbox = std::make_unique<Outbox>(slots);
-        uplink = std::make_unique<HttpUplink>(sock, http);
+        if (useMqtt)
+            uplink = std::make_unique<MqttUplink>(mqttSock, sh.clock, mqttCfg);
+        else
+            uplink = std::make_unique<HttpUplink>(sock, http);
         ClientConfig cfg;
         cfg.deviceId = id.c_str();
         cfg.samplesPerBatch = 6;
@@ -169,6 +178,8 @@ int main(int argc, char** argv) {
     const uint32_t sampleMs = static_cast<uint32_t>(std::atoi(env("SIM_SAMPLE_MS", "2000")));
     const uint32_t otaMs = static_cast<uint32_t>(std::atoi(env("SIM_OTA_CHECK_MS", "5000")));
     const int badPct = std::atoi(env("SIM_BAD_IMAGE_PCT", "0"));
+    const bool useMqtt = std::strcmp(env("SIM_TRANSPORT", "http"), "mqtt") == 0;
+    const uint16_t mqttPort = static_cast<uint16_t>(std::atoi(env("SIM_MQTT_PORT", "1883")));
     std::mt19937 rng(42);
 
     std::vector<std::unique_ptr<Device>> fleet;
@@ -188,11 +199,14 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < fleet.size(); ++i) {
         Device& d = *fleet[i];
         d.http = HttpConfig{host.c_str(), port, false, d.token.c_str(), 3000};
+        d.useMqtt = useMqtt;
+        d.mqttCfg = MqttConfig{host.c_str(), mqttPort, false, d.id.c_str(), d.token.c_str(), 60, 3000};
         d.boot_(sh);
         d.nextSample = t0 + static_cast<uint32_t>(rng() % sampleMs);
         d.nextOta = t0 + static_cast<uint32_t>(rng() % otaMs);
     }
-    std::printf("fleet-sim: %zu devices, %d%% with a crashing new image, %ds\n", fleet.size(), badPct, seconds);
+    std::printf("fleet-sim: %zu devices over %s, %d%% with a crashing new image, %ds\n", fleet.size(),
+                useMqtt ? "MQTT" : "HTTP", badPct, seconds);
 
     auto due = [](uint32_t now, uint32_t at) { return static_cast<int32_t>(now - at) >= 0; };
     const auto start = std::chrono::steady_clock::now();

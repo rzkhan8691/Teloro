@@ -6,14 +6,22 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_USER: teloro, POSTGRES_PASSWORD: teloro, POSTGRES_DB: teloro }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TELORO_TEST_DB: postgres://teloro:teloro@localhost:5432/teloro?sslmode=disable
     defaults: { run: { working-directory: backend } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
-        with: { go-version: "1.24" }
+        with: { go-version: "1.25" }
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
-      - run: go test -race ./...
+      - run: go test -race -p 1 ./...   # -p 1: database tests share one PostgreSQL
   console:
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: console } }
@@ -28,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
-        with: { go-version: "1.24" }
+        with: { go-version: "1.25" }
       - run: sudo apt-get update && sudo apt-get install -y libssl-dev gcc-arm-none-eabi libnewlib-arm-none-eabi
       - name: Host build and unit tests
         run: cmake -S firmware -B build && cmake --build build -j && ctest --test-dir build --output-on-failure
@@ -53,10 +61,18 @@ jobs:
   fleet:
     runs-on: ubuntu-latest
     needs: firmware
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_USER: teloro, POSTGRES_PASSWORD: teloro, POSTGRES_DB: teloro }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TELORO_TEST_DB: postgres://teloro:teloro@localhost:5432/teloro?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
-        with: { go-version: "1.24" }
+        with: { go-version: "1.25" }
       - run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - run: cmake -S firmware -B build && cmake --build build -j --target fleet-sim
       - name: 500 devices, server outage, no data loss
@@ -65,3 +81,7 @@ jobs:
         run: firmware/scripts/fleet-test.sh build 500 ota
       - name: Bad canary pauses the rollout
         run: SIM_SECONDS=30 SIM_BAD_IMAGE_PCT=30 EXPECT_STATE=paused firmware/scripts/fleet-test.sh build 500 ota
+      - name: 500 devices over MQTT + PostgreSQL, server restart mid-run, no loss or duplicates
+        run: firmware/scripts/fleet-mqtt-test.sh build 500 outage
+      - name: 500-device OTA with a server restart mid-rollout (campaign restored from PostgreSQL)
+        run: firmware/scripts/fleet-mqtt-test.sh build 500 ota

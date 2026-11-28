@@ -1,21 +1,16 @@
-# Local development stack. Production runs the same images on AWS (EKS or ECS)
-# with managed Postgres; on-prem installs use this file with hardened settings.
+# Local development stack. Production runs the same image on AWS ECS Fargate
+# with Amazon RDS for PostgreSQL; on-prem installs use this file with
+# hardened settings (TLS, secrets, backups).
 services:
-  emqx:            # MQTT broker for device connections (mTLS in production)
-    image: emqx/emqx:5.8
-    ports: ["1883:1883", "8883:8883", "18083:18083"]
-  nats:            # durable queue between broker and workers (JetStream)
-    image: nats:2.10
-    command: ["-js", "-sd", "/data"]
-    ports: ["4222:4222"]
-    volumes: ["nats:/data"]
-  db:              # PostgreSQL + TimescaleDB: device registry and time series
-    image: timescale/timescaledb:latest-pg16
+  db:              # PostgreSQL 16: registry, readings (monthly partitions), OTA state
+    image: postgres:16
     environment:
+      POSTGRES_USER: teloro
       POSTGRES_PASSWORD: teloro-dev
       POSTGRES_DB: teloro
     ports: ["5432:5432"]
     volumes: ["db:/var/lib/postgresql/data"]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "teloro"], interval: 5s, retries: 10 }
   influxdb:        # stands in for a customer's InfluxDB in dev
     image: influxdb:2.7
     environment:
@@ -26,16 +21,18 @@ services:
       DOCKER_INFLUXDB_INIT_BUCKET: plant
       DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: dev-token
     ports: ["8086:8086"]
-  ingest:
+  server:          # teloro-server: MQTT :1883, device HTTPS + console :8080
     build: { context: ../backend, dockerfile: Dockerfile }
     environment:
       TELORO_LICENSE_PUB: ${TELORO_LICENSE_PUB:?run teloro-license keygen and export the public key}
+      TELORO_DB_URL: postgres://teloro:teloro-dev@db:5432/teloro?sslmode=disable
       INFLUX_URL: http://influxdb:8086
       INFLUX_ORG: acme
       INFLUX_BUCKET: plant
       INFLUX_TOKEN: dev-token
-    ports: ["8080:8080"]
-    depends_on: [influxdb]
+    ports: ["8080:8080", "1883:1883"]
+    depends_on:
+      db: { condition: service_healthy }
+      influxdb: { condition: service_started }
 volumes:
-  nats: {}
   db: {}

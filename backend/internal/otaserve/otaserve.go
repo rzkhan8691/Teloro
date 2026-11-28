@@ -31,6 +31,10 @@ type Authenticator func(r *http.Request) (string, bool)
 // Server serves one active campaign at a time.
 type Server struct {
 	Auth Authenticator
+	// OnReport, if set, persists a device report before it is acknowledged
+	// (so campaign progress survives a server restart). An error makes the
+	// device retry the report.
+	OnReport func(version, device string, s ota.Status) error
 
 	mu       sync.Mutex
 	release  *Release
@@ -56,6 +60,14 @@ func (s *Server) Start(rel *Release, plan ota.Plan, devices []string) error {
 	c, err := ota.New(plan, devices)
 	if err != nil {
 		return err
+	}
+	return s.Install(rel, c)
+}
+
+// Install makes an existing (e.g. restored) campaign the active one.
+func (s *Server) Install(rel *Release, c *ota.Campaign) error {
+	if rel == nil || c == nil || c.Plan().FirmwareVersion != rel.Version {
+		return errors.New("otaserve: campaign does not match release")
 	}
 	s.mu.Lock()
 	s.release, s.campaign = rel, c
@@ -158,6 +170,16 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "bad status", http.StatusBadRequest)
 		return
+	}
+	if _, in := c.DeviceStatus(dev); !in {
+		http.Error(w, "device not in campaign", http.StatusNotFound)
+		return
+	}
+	if s.OnReport != nil {
+		if err := s.OnReport(rel.Version, dev, st); err != nil {
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	if err := c.Report(dev, st); err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
