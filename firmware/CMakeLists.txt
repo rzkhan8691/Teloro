@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_options(-Wall -Wextra -Werror)
 
 # Portable SDK core: no heap, no OS, no TLS library.
-add_library(teloro_core core/src/outbox.cpp core/src/batch.cpp core/src/uplink.cpp core/src/client.cpp core/src/ota.cpp)
+add_library(teloro_core core/src/outbox.cpp core/src/batch.cpp core/src/uplink.cpp core/src/client.cpp core/src/ota.cpp core/src/ota_client.cpp)
 target_include_directories(teloro_core PUBLIC core/include)
 
 # Host port (tests, simulator, CI end-to-end).
@@ -26,3 +26,6 @@ endforeach()
 
 add_executable(ota-verify examples/ota-verify/main.cpp)
 target_link_libraries(ota-verify teloro_posix)
+
+add_executable(fleet-sim examples/fleet-sim/main.cpp)
+target_link_libraries(fleet-sim teloro_posix)

@@ -41,3 +41,18 @@ jobs:
               -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Ifirmware/core/include -c $f -o /tmp/$(basename $f).o
           done
           arm-none-eabi-size /tmp/*.o
+  fleet:
+    runs-on: ubuntu-latest
+    needs: firmware
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.24" }
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - run: cmake -S firmware -B build && cmake --build build -j --target fleet-sim
+      - name: 500 devices, server outage, no data loss
+        run: firmware/scripts/fleet-test.sh build 500 outage
+      - name: 500 devices, bulk OTA with 2% crashing units rolling back
+        run: firmware/scripts/fleet-test.sh build 500 ota
+      - name: Bad canary pauses the rollout
+        run: SIM_SECONDS=30 SIM_BAD_IMAGE_PCT=30 EXPECT_STATE=paused firmware/scripts/fleet-test.sh build 500 ota

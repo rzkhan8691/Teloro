@@ -61,6 +61,8 @@ public:
     void abort();
 
     OtaState state() const { return state_; }
+    const char* runningVersion() const { return running_; }
+    bool trialPending() { return boot_.trialPending(); }
     OtaError lastError() const { return err_; }
     uint32_t received() const { return written_; }
     uint8_t percent() const { return m_.size ? static_cast<uint8_t>(written_ * 100ULL / m_.size) : 0; }
