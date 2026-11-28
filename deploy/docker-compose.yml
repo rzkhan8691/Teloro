@@ -1,0 +1,41 @@
+# Local development stack. Production runs the same images on AWS (EKS or ECS)
+# with managed Postgres; on-prem installs use this file with hardened settings.
+services:
+  emqx:            # MQTT broker for device connections (mTLS in production)
+    image: emqx/emqx:5.8
+    ports: ["1883:1883", "8883:8883", "18083:18083"]
+  nats:            # durable queue between broker and workers (JetStream)
+    image: nats:2.10
+    command: ["-js", "-sd", "/data"]
+    ports: ["4222:4222"]
+    volumes: ["nats:/data"]
+  db:              # PostgreSQL + TimescaleDB: device registry and time series
+    image: timescale/timescaledb:latest-pg16
+    environment:
+      POSTGRES_PASSWORD: teloro-dev
+      POSTGRES_DB: teloro
+    ports: ["5432:5432"]
+    volumes: ["db:/var/lib/postgresql/data"]
+  influxdb:        # stands in for a customer's InfluxDB in dev
+    image: influxdb:2.7
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: dev
+      DOCKER_INFLUXDB_INIT_PASSWORD: teloro-dev-pass
+      DOCKER_INFLUXDB_INIT_ORG: acme
+      DOCKER_INFLUXDB_INIT_BUCKET: plant
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: dev-token
+    ports: ["8086:8086"]
+  ingest:
+    build: { context: ../backend, dockerfile: Dockerfile }
+    environment:
+      TELORO_LICENSE_PUB: ${TELORO_LICENSE_PUB:?run teloro-license keygen and export the public key}
+      INFLUX_URL: http://influxdb:8086
+      INFLUX_ORG: acme
+      INFLUX_BUCKET: plant
+      INFLUX_TOKEN: dev-token
+    ports: ["8080:8080"]
+    depends_on: [influxdb]
+volumes:
+  nats: {}
+  db: {}
