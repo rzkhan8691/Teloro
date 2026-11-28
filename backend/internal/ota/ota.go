@@ -203,3 +203,54 @@ func (c *Campaign) failureRate(i int) float64 {
 	}
 	return float64(bad) / float64(len(c.waves[i]))
 }
+
+// Restore rebuilds a campaign after a server restart from the persisted
+// plan, targets, per-device statuses and operator state. Waves are
+// recomputed exactly as New does; a wave counts as released when any of its
+// devices has moved past Pending, and its still-pending devices are notified
+// again so they pick the update up on their next check.
+func Restore(p Plan, devices []string, status map[string]Status, state State) (*Campaign, error) {
+	c, err := New(p, devices)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for d, s := range status {
+		if _, ok := c.status[d]; ok {
+			c.status[d] = s
+		}
+	}
+	released := 0
+	for i, w := range c.waves {
+		for _, d := range w {
+			if c.status[d] != Pending {
+				released = i + 1
+				break
+			}
+		}
+	}
+	for i := 0; i < released; i++ {
+		for _, d := range c.waves[i] {
+			if c.status[d] == Pending {
+				c.status[d] = Notified
+			}
+		}
+	}
+	c.wave = released
+	switch state {
+	case Paused, Aborted:
+		c.state = state
+	}
+	if c.state == Running && c.wave == len(c.waves) && c.waveDone(c.wave-1) {
+		if c.failureRate(c.wave-1) > c.plan.MaxFailureRate {
+			c.state = Paused
+		} else {
+			c.state = Completed
+		}
+	}
+	return c, nil
+}
+
+// Plan returns the campaign's plan.
+func (c *Campaign) Plan() Plan { return c.plan }

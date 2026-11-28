@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -19,6 +20,9 @@ type Server struct {
 	Store *fleet.Store
 	// Console, if set, serves the built web app (index.html fallback for SPA routes).
 	Console fs.FS
+	// History, if set, serves variable history (e.g. from PostgreSQL)
+	// instead of the in-memory series.
+	History func(ctx context.Context, device, name string) ([]fleet.Point, error)
 	// Actor names the signed-in user for the audit log. SSO/RBAC replaces this.
 	Actor func(r *http.Request) string
 }
@@ -124,7 +128,16 @@ func (s *Server) device(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) series(w http.ResponseWriter, r *http.Request) {
-	pts := s.Store.Series(r.PathValue("id"), r.PathValue("var"))
+	var pts []fleet.Point
+	if s.History != nil {
+		var err error
+		if pts, err = s.History(r.Context(), r.PathValue("id"), r.PathValue("var")); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	} else {
+		pts = s.Store.Series(r.PathValue("id"), r.PathValue("var"))
+	}
 	if pts == nil {
 		pts = []fleet.Point{}
 	}

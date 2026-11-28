@@ -13,6 +13,7 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 
@@ -41,9 +42,63 @@ type Ack struct {
 	Watermark uint64 `json:"wm"`
 }
 
-// Handler serves POST /v1/telemetry.
+// Storer durably stores a batch exactly once and reports whether it had
+// already been stored. Watermark may be 0 when the store does not track it.
+// Returning an error means "not stored": the device keeps the batch.
+type Storer interface {
+	Store(ctx context.Context, b telemetry.Batch) (duplicate bool, watermark uint64, err error)
+}
+
+// MemStorer combines an in-memory dedupe tracker with a Sink (dev and tests).
+type MemStorer struct {
+	Dedup dedupe.Store
+	Sink  Sink
+}
+
+func (m MemStorer) Store(ctx context.Context, b telemetry.Batch) (bool, uint64, error) {
+	if m.Dedup.Seen(b.DeviceID, b.Seq) {
+		return true, m.Dedup.Watermark(b.DeviceID), nil
+	}
+	if err := m.Sink.Accept(ctx, b); err != nil {
+		return false, 0, err
+	}
+	m.Dedup.MarkIfNew(b.DeviceID, b.Seq)
+	return false, m.Dedup.Watermark(b.DeviceID), nil
+}
+
+// Errors from Process. Transports map them to their own codes.
+var (
+	ErrForbidden   = errors.New("device id does not match credentials")
+	ErrUnavailable = errors.New("temporarily unavailable")
+)
+
+// BadBatchError means the payload is invalid; retrying will not help.
+type BadBatchError struct{ Err error }
+
+func (e BadBatchError) Error() string { return e.Err.Error() }
+
+// Process is the transport-independent ingest path shared by HTTP and MQTT:
+// decode, check the batch belongs to the authenticated device, store once,
+// and build the ack. The ack must only be sent when err is nil.
+func Process(ctx context.Context, st Storer, device string, body []byte) (Ack, error) {
+	b, err := telemetry.Decode(body)
+	if err != nil {
+		return Ack{}, BadBatchError{err}
+	}
+	if b.DeviceID != device {
+		return Ack{}, ErrForbidden
+	}
+	dup, wm, err := st.Store(ctx, b)
+	if err != nil {
+		return Ack{}, ErrUnavailable
+	}
+	return Ack{Seq: b.Seq, Duplicate: dup, Watermark: wm}, nil
+}
+
+// Handler serves POST /v1/telemetry. Set Store, or Dedup and Sink.
 type Handler struct {
 	Auth  Authenticator
+	Store Storer
 	Dedup dedupe.Store
 	Sink  Sink
 }
@@ -65,27 +120,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "body too large or unreadable", http.StatusRequestEntityTooLarge)
 		return
 	}
-	b, err := telemetry.Decode(body)
-	if err != nil {
+	st := h.Store
+	if st == nil {
+		st = MemStorer{Dedup: h.Dedup, Sink: h.Sink}
+	}
+	ack, err := Process(r.Context(), st, device, body)
+	var bad BadBatchError
+	switch {
+	case errors.As(err, &bad):
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
-	}
-	if b.DeviceID != device {
-		http.Error(w, "device id does not match credentials", http.StatusForbidden)
+	case errors.Is(err, ErrForbidden):
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	case err != nil:
+		// Not stored: 503 tells the device to keep the batch and retry.
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	ack := Ack{Seq: b.Seq}
-	if h.Dedup.Seen(b.DeviceID, b.Seq) {
-		ack.Duplicate = true
-	} else {
-		if err := h.Sink.Accept(r.Context(), b); err != nil {
-			// Not stored: 503 tells the device to keep the batch and retry.
-			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		h.Dedup.MarkIfNew(b.DeviceID, b.Seq)
-	}
-	ack.Watermark = h.Dedup.Watermark(b.DeviceID)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(ack)
 }
