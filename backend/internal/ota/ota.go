@@ -166,6 +166,14 @@ func (c *Campaign) set(from, to State) {
 	}
 }
 
+// DeviceStatus returns one device's status and whether it is in the campaign.
+func (c *Campaign) DeviceStatus(device string) (Status, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, ok := c.status[device]
+	return s, ok
+}
+
 // Progress counts devices per status.
 func (c *Campaign) Progress() map[Status]int {
 	c.mu.Lock()

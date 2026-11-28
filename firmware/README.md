@@ -8,6 +8,8 @@
 | `examples/sensor-node/` | Example device publishing temperature, flow and pump status |
 | `examples/ota-verify/` | Runs a signed image through the device OTA checks |
 | `scripts/e2e.sh` | Device to server test with a server outage in the middle |
+| `examples/fleet-sim/` | Runs hundreds of virtual devices on the real SDK code (RAM flash, simulated reboots) |
+| `scripts/fleet-test.sh` | 500-device scenarios: `outage` (no data loss) and `ota` (bulk update, rollbacks, auto-pause) |
 
 ## Using the SDK
 
@@ -38,6 +40,8 @@ cloud within 3 boots.
 ```sh
 cmake -S firmware -B build && cmake --build build && ctest --test-dir build
 firmware/scripts/e2e.sh build
+firmware/scripts/fleet-test.sh build 500 outage
+firmware/scripts/fleet-test.sh build 500 ota
 ```
 
 The core compiles for Cortex-M33 at about 5 KB of code (`-Os`, no exceptions or RTTI).

@@ -8,15 +8,21 @@
 //	TELORO_ADDR            listen address (default :8080)
 //	TELORO_LICENSE_PUB     hex Ed25519 public key (required)
 //	INFLUX_URL, INFLUX_ORG, INFLUX_BUCKET, INFLUX_TOKEN   optional forwarding
+//	TELORO_OTA_MANIFEST, TELORO_OTA_IMAGE   optional: start an OTA campaign (manifest from teloro-fwsign)
+//	TELORO_OTA_DEVICES     file with one target device ID per line
+//	TELORO_OTA_CANARY      canary wave percent (default 5)
+//	TELORO_OTA_MAXFAIL     failure rate that pauses the campaign (default 0.1)
 package main
 
 import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"encoding/json"
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +30,8 @@ import (
 	"github.com/rzkhan8691/teloro/backend/internal/influx"
 	"github.com/rzkhan8691/teloro/backend/internal/ingest"
 	"github.com/rzkhan8691/teloro/backend/internal/license"
+	"github.com/rzkhan8691/teloro/backend/internal/ota"
+	"github.com/rzkhan8691/teloro/backend/internal/otaserve"
 	"github.com/rzkhan8691/teloro/backend/internal/telemetry"
 )
 
@@ -49,27 +57,66 @@ func main() {
 		}
 		return nil
 	})
-	h := &ingest.Handler{
-		Auth: func(r *http.Request) (string, bool) {
-			tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if !ok {
-				return "", false
-			}
-			c, err := license.Verify(pub, tok, time.Now(), 0)
-			if err != nil || c.Kind != license.KindDevice {
-				return "", false
-			}
-			return c.Subject, true
-		},
-		Dedup: dedupe.NewTracker(),
-		Sink:  sink,
+	auth := func(r *http.Request) (string, bool) {
+		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok {
+			return "", false
+		}
+		c, err := license.Verify(pub, tok, time.Now(), 0)
+		if err != nil || c.Kind != license.KindDevice {
+			return "", false
+		}
+		return c.Subject, true
 	}
+	h := &ingest.Handler{Auth: auth, Dedup: dedupe.NewTracker(), Sink: sink}
 	mux := http.NewServeMux()
 	mux.Handle("/v1/telemetry", h)
+	otaSrv := &otaserve.Server{Auth: auth}
+	otaSrv.Register(mux)
+	if mf := os.Getenv("TELORO_OTA_MANIFEST"); mf != "" {
+		if err := startCampaign(otaSrv, mf); err != nil {
+			log.Fatalf("OTA campaign: %v", err)
+		}
+	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("teloro-ingest listening on %s", addr)
 	log.Fatal(srv.ListenAndServe())
+}
+
+func startCampaign(s *otaserve.Server, manifestPath string) error {
+	man, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return err
+	}
+	img, err := os.ReadFile(os.Getenv("TELORO_OTA_IMAGE"))
+	if err != nil {
+		return err
+	}
+	ids, err := os.ReadFile(os.Getenv("TELORO_OTA_DEVICES"))
+	if err != nil {
+		return err
+	}
+	var devices []string
+	for _, l := range strings.Split(string(ids), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			devices = append(devices, l)
+		}
+	}
+	var m struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(man, &m); err != nil {
+		return err
+	}
+	canary, _ := strconv.Atoi(env("TELORO_OTA_CANARY", "5"))
+	maxFail, _ := strconv.ParseFloat(env("TELORO_OTA_MAXFAIL", "0.1"), 64)
+	if err := s.Start(&otaserve.Release{Version: m.Version, Manifest: man, Image: img},
+		ota.Plan{CanaryPercent: canary, MaxFailureRate: maxFail}, devices); err != nil {
+		return err
+	}
+	log.Printf("OTA campaign: %s (%d bytes) to %d devices, canary %d%%", m.Version, len(img), len(devices), canary)
+	return nil
 }
 
 func env(k, def string) string {

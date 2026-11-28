@@ -31,6 +31,8 @@ func main() {
 		err = keygen(os.Args[2:])
 	case "device":
 		err = device(os.Args[2:])
+	case "fleet":
+		err = fleet(os.Args[2:])
 	case "verify":
 		err = verify(os.Args[2:])
 	default:
@@ -43,7 +45,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: teloro-license keygen|device|verify [flags]")
+	fmt.Fprintln(os.Stderr, "usage: teloro-license keygen|device|fleet|verify [flags]")
 	os.Exit(2)
 }
 
@@ -101,6 +103,30 @@ func device(args []string) error {
 		return err
 	}
 	fmt.Println(tok)
+	return nil
+}
+
+// fleet issues tokens for n simulated devices as CSV lines "id,token".
+func fleet(args []string) error {
+	fs := flag.NewFlagSet("fleet", flag.ExitOnError)
+	keyPath := fs.String("key", "license.key", "private key file")
+	n := fs.Int("n", 500, "number of devices")
+	prefix := fs.String("prefix", "SIM", "device ID prefix")
+	cus := fs.String("customer", "simulation", "customer ID")
+	fs.Parse(args)
+	priv, err := readHexKey(*keyPath, ed25519.PrivateKeySize)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for i := 1; i <= *n; i++ {
+		id := fmt.Sprintf("%s-%04d", *prefix, i)
+		tok, err := license.Issue(priv, license.FiveYearDevice(id, *cus, "standard", fmt.Sprintf("%s-t", id), now))
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s,%s\n", id, tok)
+	}
 	return nil
 }
 
