@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/rzkhan8691/teloro/backend/internal/fleet"
+	"github.com/rzkhan8691/teloro/backend/internal/integrations"
 	"github.com/rzkhan8691/teloro/backend/internal/pgstore"
+	"github.com/rzkhan8691/teloro/backend/internal/rules"
 	"github.com/rzkhan8691/teloro/backend/internal/telemetry"
 )
 
@@ -20,6 +22,9 @@ const OfflineAfter = 3 * time.Minute
 type Bridge struct {
 	Fleet *fleet.Store
 	DB    *pgstore.Store
+	// Sink, if set, stores events durably and fans them out to webhooks
+	// (integrations.Service.Emit). Otherwise events go to the events table.
+	Sink func(ctx context.Context, e integrations.Event) (integrations.Event, error)
 
 	mu        sync.Mutex
 	connected map[string]bool
@@ -50,6 +55,15 @@ func (b *Bridge) Hydrate(ctx context.Context) error {
 			fd.Online = now.Sub(*d.LastSeen) < OfflineAfter
 		}
 		b.Fleet.PutDevice(fd)
+	}
+	// Recent events, so the live feed and overview survive a restart.
+	evs, err := b.DB.RecentEvents(ctx, 1000)
+	if err != nil {
+		return err
+	}
+	for i := len(evs) - 1; i >= 0; i-- {
+		e := evs[i]
+		b.Fleet.Emit(fleet.Event{At: e.At, DeviceID: e.DeviceID, Customer: e.Customer, Name: e.Name, Data: e.Data, Level: e.Lvl})
 	}
 	lat, err := b.DB.LatestAll(ctx)
 	if err != nil {
@@ -121,10 +135,40 @@ func (b *Bridge) Disconnected(id string) {
 }
 
 func (b *Bridge) event(id, name, data, lvl string) {
-	e := b.Fleet.Emit(fleet.Event{DeviceID: id, Name: name, Data: data, Level: lvl})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	b.DB.AddEvent(ctx, pgstore.Event{At: e.At, DeviceID: id, Customer: e.Customer, Name: name, Data: data, Lvl: lvl})
+	b.Emit(ctx, integrations.Event{DeviceID: id, Name: name, Data: data, Level: lvl})
+}
+
+// Emit publishes an event to the console stream and stores it (and, with a
+// Sink, queues it for matching webhooks).
+func (b *Bridge) Emit(ctx context.Context, e integrations.Event) {
+	fe := b.Fleet.Emit(fleet.Event{At: e.At, DeviceID: e.DeviceID, Customer: e.Customer, Name: e.Name, Data: e.Data, Level: e.Level})
+	if e.Customer == "" {
+		e.Customer = fe.Customer
+	}
+	e.At = fe.At
+	if b.Sink != nil {
+		b.Sink(ctx, e)
+		return
+	}
+	b.DB.AddEvent(ctx, pgstore.Event{At: e.At, DeviceID: e.DeviceID, Customer: e.Customer, Name: e.Name, Data: e.Data, Lvl: e.Level})
+}
+
+// Customer returns a device's customer ("" if unknown).
+func (b *Bridge) Customer(id string) string {
+	d, _ := b.Fleet.Device(id)
+	return d.Customer
+}
+
+// States lists devices for offline rules.
+func (b *Bridge) States() []rules.DeviceState {
+	ds := b.Fleet.Devices(fleet.Filter{})
+	out := make([]rules.DeviceState, len(ds))
+	for i, d := range ds {
+		out[i] = rules.DeviceState{ID: d.ID, Customer: d.Customer, LastSeen: d.LastSeen}
+	}
+	return out
 }
 
 // Sweep marks HTTP-only devices offline after OfflineAfter of silence.

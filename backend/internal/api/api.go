@@ -23,8 +23,33 @@ type Server struct {
 	// History, if set, serves variable history (e.g. from PostgreSQL)
 	// instead of the in-memory series.
 	History func(ctx context.Context, device, name string) ([]fleet.Point, error)
+	// Scope returns the customer a request is limited to ("" = whole fleet,
+	// for platform staff). Set by the sign-in layer.
+	Scope func(r *http.Request) string
+	// Routes adds or replaces routes (pattern -> handler), e.g. database-backed
+	// integrations, rules, accounts and billing in teloro-server.
+	Routes map[string]http.HandlerFunc
 	// Actor names the signed-in user for the audit log. SSO/RBAC replaces this.
 	Actor func(r *http.Request) string
+}
+
+func (s *Server) scope(r *http.Request) string {
+	if s.Scope != nil {
+		return s.Scope(r)
+	}
+	return ""
+}
+
+// visible returns a device if the request may see it.
+func (s *Server) visible(r *http.Request, id string) (fleet.Device, bool) {
+	d, ok := s.Store.Device(id)
+	if !ok {
+		return d, false
+	}
+	if sc := s.scope(r); sc != "" && d.Customer != sc {
+		return fleet.Device{}, false
+	}
+	return d, true
 }
 
 func (s *Server) actor(r *http.Request) string {
@@ -37,24 +62,39 @@ func (s *Server) actor(r *http.Request) string {
 // Handler returns the root handler.
 func (s *Server) Handler() http.Handler {
 	m := http.NewServeMux()
-	m.HandleFunc("GET /api/overview", s.overview)
-	m.HandleFunc("GET /api/devices", s.devices)
-	m.HandleFunc("GET /api/devices/{id}", s.device)
-	m.HandleFunc("GET /api/devices/{id}/series/{var}", s.series)
-	m.HandleFunc("GET /api/devices/{id}/events", s.deviceEvents)
-	m.HandleFunc("POST /api/devices/{id}/functions/{fn}", s.callFunction)
-	m.HandleFunc("GET /api/events", s.events)
-	m.HandleFunc("GET /api/stream", s.stream)
-	m.HandleFunc("GET /api/firmware", s.firmware)
-	m.HandleFunc("POST /api/firmware", s.addFirmware)
-	m.HandleFunc("GET /api/campaigns", s.campaigns)
-	m.HandleFunc("POST /api/campaigns", s.createCampaign)
-	m.HandleFunc("POST /api/campaigns/{id}/{action}", s.controlCampaign)
-	m.HandleFunc("GET /api/integrations", s.integrations)
-	m.HandleFunc("POST /api/integrations", s.addIntegration)
-	m.HandleFunc("POST /api/integrations/{id}/{action}", s.toggleIntegration)
-	m.HandleFunc("GET /api/licenses", s.licenses)
-	m.HandleFunc("GET /api/audit", s.audit)
+	routes := map[string]http.HandlerFunc{}
+	h := func(pattern string, fn http.HandlerFunc) {
+		if o, ok := s.Routes[pattern]; ok {
+			fn = o
+		}
+		routes[pattern] = fn
+		m.HandleFunc(pattern, fn)
+	}
+	defer func() {
+		for p, fn := range s.Routes {
+			if _, done := routes[p]; !done {
+				m.HandleFunc(p, fn)
+			}
+		}
+	}()
+	h("GET /api/overview", s.overview)
+	h("GET /api/devices", s.devices)
+	h("GET /api/devices/{id}", s.device)
+	h("GET /api/devices/{id}/series/{var}", s.series)
+	h("GET /api/devices/{id}/events", s.deviceEvents)
+	h("POST /api/devices/{id}/functions/{fn}", s.callFunction)
+	h("GET /api/events", s.events)
+	h("GET /api/stream", s.stream)
+	h("GET /api/firmware", s.firmware)
+	h("POST /api/firmware", s.addFirmware)
+	h("GET /api/campaigns", s.campaigns)
+	h("POST /api/campaigns", s.createCampaign)
+	h("POST /api/campaigns/{id}/{action}", s.controlCampaign)
+	h("GET /api/integrations", s.integrations)
+	h("POST /api/integrations", s.addIntegration)
+	h("POST /api/integrations/{id}/{action}", s.toggleIntegration)
+	h("GET /api/licenses", s.licenses)
+	h("GET /api/audit", s.audit)
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	if s.Console != nil {
 		m.Handle("/", spa(s.Console))
@@ -106,12 +146,16 @@ func limit(r *http.Request, def, max int) int {
 }
 
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.Store.Overview(time.Now()))
+	writeJSON(w, 200, s.Store.OverviewFor(time.Now(), s.scope(r)))
 }
 
 func (s *Server) devices(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	ds := s.Store.Devices(fleet.Filter{Query: q.Get("q"), Group: q.Get("group"), Customer: q.Get("customer"), Status: q.Get("status")})
+	cust := q.Get("customer")
+	if sc := s.scope(r); sc != "" {
+		cust = sc
+	}
+	ds := s.Store.Devices(fleet.Filter{Query: q.Get("q"), Group: q.Get("group"), Customer: cust, Status: q.Get("status")})
 	if ds == nil {
 		ds = []fleet.Device{}
 	}
@@ -119,7 +163,7 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) device(w http.ResponseWriter, r *http.Request) {
-	d, ok := s.Store.Device(r.PathValue("id"))
+	d, ok := s.visible(r, r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, fmt.Errorf("device not found"))
 		return
@@ -128,6 +172,10 @@ func (s *Server) device(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) series(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.visible(r, r.PathValue("id")); !ok {
+		writeErr(w, 404, fmt.Errorf("device not found"))
+		return
+	}
 	var pts []fleet.Point
 	if s.History != nil {
 		var err error
@@ -145,6 +193,10 @@ func (s *Server) series(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deviceEvents(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.visible(r, r.PathValue("id")); !ok {
+		writeErr(w, 404, fmt.Errorf("device not found"))
+		return
+	}
 	ev := s.Store.Events(r.PathValue("id"), limit(r, 100, 1000))
 	if ev == nil {
 		ev = []fleet.Event{}
@@ -154,7 +206,7 @@ func (s *Server) deviceEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) callFunction(w http.ResponseWriter, r *http.Request) {
 	id, fn := r.PathValue("id"), r.PathValue("fn")
-	d, ok := s.Store.Device(id)
+	d, ok := s.visible(r, id)
 	if !ok {
 		writeErr(w, 404, fmt.Errorf("device not found"))
 		return
@@ -196,7 +248,7 @@ func argSuffix(a string) string {
 }
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
-	ev := s.Store.Events("", limit(r, 200, 5000))
+	ev := s.Store.EventsFor("", s.scope(r), limit(r, 200, 5000))
 	if ev == nil {
 		ev = []fleet.Event{}
 	}
@@ -214,6 +266,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	ch, cancel := s.Store.Subscribe()
 	defer cancel()
+	sc := s.scope(r)
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	fmt.Fprint(w, ": connected\n\n")
@@ -226,6 +279,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, ": ping\n\n")
 			fl.Flush()
 		case e := <-ch:
+			if sc != "" && e.Customer != sc {
+				continue
+			}
 			b, _ := json.Marshal(e)
 			fmt.Fprintf(w, "id: %d\nevent: device\ndata: %s\n\n", e.ID, b)
 			fl.Flush()
@@ -349,7 +405,11 @@ type LicenseRow struct {
 func (s *Server) licenses(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	rows := []LicenseRow{}
-	for _, d := range s.Store.Devices(fleet.Filter{Customer: r.URL.Query().Get("customer")}) {
+	cust := r.URL.Query().Get("customer")
+	if sc := s.scope(r); sc != "" {
+		cust = sc
+	}
+	for _, d := range s.Store.Devices(fleet.Filter{Customer: cust}) {
 		days := int(d.ActivationExpires.Sub(now).Hours() / 24)
 		st := "active"
 		switch {

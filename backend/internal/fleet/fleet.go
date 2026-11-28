@@ -311,11 +311,17 @@ func (s *Store) Emit(e Event) Event {
 }
 
 // Events returns the newest events first, optionally for one device.
-func (s *Store) Events(deviceID string, limit int) []Event {
+func (s *Store) Events(deviceID string, limit int) []Event { return s.EventsFor(deviceID, "", limit) }
+
+// EventsFor also limits events to one customer ("" = all).
+func (s *Store) EventsFor(deviceID, customer string, limit int) []Event {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []Event
 	for i := len(s.events) - 1; i >= 0 && len(out) < limit; i-- {
+		if customer != "" && s.events[i].Customer != customer {
+			continue
+		}
 		if deviceID == "" || s.events[i].DeviceID == deviceID {
 			out = append(out, s.events[i])
 		}
@@ -562,11 +568,17 @@ type Overview struct {
 	Customers      []string       `json:"customers"`
 }
 
-func (s *Store) Overview(now time.Time) Overview {
+func (s *Store) Overview(now time.Time) Overview { return s.OverviewFor(now, "") }
+
+// OverviewFor limits the overview to one customer ("" = whole fleet).
+func (s *Store) OverviewFor(now time.Time, customer string) Overview {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	o := Overview{ByFirmware: map[string]int{}, ByGroup: map[string]int{}, ByCustomer: map[string]int{}}
 	for _, d := range s.devices {
+		if customer != "" && d.Customer != customer {
+			continue
+		}
 		o.Devices++
 		if d.Online {
 			o.Online++
@@ -583,6 +595,9 @@ func (s *Store) Overview(now time.Time) Overview {
 	}
 	cut := now.Add(-24 * time.Hour)
 	for i := len(s.events) - 1; i >= 0 && s.events[i].At.After(cut); i-- {
+		if customer != "" && s.events[i].Customer != customer {
+			continue
+		}
 		o.Events24h++
 		if s.events[i].Level != "info" {
 			o.Alerts24h++

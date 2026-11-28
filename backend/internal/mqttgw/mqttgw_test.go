@@ -130,13 +130,18 @@ func (f *flaky) Accept(_ context.Context, b telemetry.Batch) error {
 	return nil
 }
 
+var revoked sync.Map
+
 func start(t *testing.T, sink *flaky) string {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := ln.Addr().String()
 	ln.Close()
 	g, err := New(Config{
-		Addr:  addr,
-		Auth:  func(u, p string) (string, bool) { return u, p == "token-"+u },
+		Addr: addr,
+		Auth: func(u, p string) (string, bool) {
+			_, r := revoked.Load(u)
+			return u, p == "token-"+u && !r
+		},
 		Store: ingest.MemStorer{Dedup: dedupe.NewTracker(), Sink: sink},
 	})
 	if err != nil {
@@ -233,5 +238,28 @@ func TestPublishToOtherDeviceDisconnects(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if len(sink.n) != 0 {
 		t.Fatal("cross-device publish stored")
+	}
+}
+
+func TestRevokedWhileConnected(t *testing.T) {
+	sink := &flaky{n: map[string]int{}}
+	addr := start(t, sink)
+	c, _ := dial(t, addr, "dev-9", "token-dev-9")
+	c.subscribe(t, "teloro/v1/dev-9/ack")
+	c.publish("teloro/v1/dev-9/telemetry", 1, batchJSON("dev-9", 1))
+	if _, ok := c.next(); !ok {
+		t.Fatal("no ack before revocation")
+	}
+	revoked.Store("dev-9", true)
+	defer revoked.Delete("dev-9")
+	c.publish("teloro/v1/dev-9/telemetry", 2, batchJSON("dev-9", 2))
+	if p, ok := c.next(); ok {
+		t.Fatalf("revoked device got %s", p)
+	}
+	if sink.n["dev-9/2"] != 0 {
+		t.Fatal("revoked device's batch stored")
+	}
+	if _, rc := dial(t, addr, "dev-9", "token-dev-9"); rc == 0 {
+		t.Fatal("revoked device reconnected")
 	}
 }
