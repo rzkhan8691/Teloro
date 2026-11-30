@@ -187,7 +187,7 @@ func (wb *Web) Routes() map[string]http.HandlerFunc {
 		"POST /api/users":                   wb.createUser,
 		"POST /api/users/{id}":              wb.updateUser,
 
-		"GET /api/licenses":              wb.listLicenses,
+		"GET /api/licenses":        wb.listLicenses,
 		"POST /api/devices":        wb.addDevice,
 		"DELETE /api/devices/{id}": wb.removeDevice,
 

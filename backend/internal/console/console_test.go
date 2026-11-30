@@ -221,7 +221,9 @@ func TestAddAndRemoveDevices(t *testing.T) {
 	lic := &licensing.Service{Pool: db.Pool, Key: priv}
 	fl := fleet.NewStore()
 	web := &Web{Accounts: acc, Licensing: lic, Devices: &registry.Service{Pool: db.Pool, Licensing: lic}}
-	web.OnDeviceAdded = func(a registry.Added) { fl.PutDevice(fleet.Device{ID: a.ID, Name: a.Name, Customer: a.Customer, Group: a.Group}) }
+	web.OnDeviceAdded = func(a registry.Added) {
+		fl.PutDevice(fleet.Device{ID: a.ID, Name: a.Name, Customer: a.Customer, Group: a.Group})
+	}
 	web.OnDeviceRemoved = func(id string) { fl.RemoveDevice(id) }
 	ui := &api.Server{Store: fl, Scope: Scope, Actor: Actor, Routes: web.Routes()}
 	srv := httptest.NewServer(web.Middleware(ui.Handler()))
