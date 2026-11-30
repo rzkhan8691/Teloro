@@ -21,6 +21,7 @@ import (
 	"github.com/rzkhan8691/teloro/backend/internal/billing"
 	"github.com/rzkhan8691/teloro/backend/internal/integrations"
 	"github.com/rzkhan8691/teloro/backend/internal/licensing"
+	"github.com/rzkhan8691/teloro/backend/internal/registry"
 	"github.com/rzkhan8691/teloro/backend/internal/rules"
 )
 
@@ -36,6 +37,10 @@ type Web struct {
 	Rules        *rules.Engine
 	Licensing    *licensing.Service
 	Billing      *billing.Service
+	Devices      *registry.Service
+	// OnDeviceAdded and OnDeviceRemoved update the live fleet.
+	OnDeviceAdded   func(registry.Added)
+	OnDeviceRemoved func(id string)
 	// SecureCookie marks the session cookie Secure (set behind HTTPS).
 	SecureCookie bool
 	// OnRulesChanged is called after rule edits (e.g. reload other instances).
@@ -95,6 +100,9 @@ func requirement(method, path string) (accounts.Role, bool) {
 			return accounts.Viewer, true
 		}
 		return accounts.Operator, true
+	case !read && (path == "/api/devices" || method == http.MethodDelete && strings.HasPrefix(path, "/api/devices/")):
+		// Adding a device issues a billable activation; removing one revokes it.
+		return accounts.Admin, false
 	case path == "/api/licenses/issue":
 		return accounts.Admin, true
 	case strings.HasPrefix(path, "/api/billing/") && !read, strings.HasPrefix(path, "/api/invoices/"):
@@ -180,6 +188,9 @@ func (wb *Web) Routes() map[string]http.HandlerFunc {
 		"POST /api/users/{id}":              wb.updateUser,
 
 		"GET /api/licenses":              wb.listLicenses,
+		"POST /api/devices":        wb.addDevice,
+		"DELETE /api/devices/{id}": wb.removeDevice,
+
 		"POST /api/licenses/issue":       wb.issueLicenses,
 		"POST /api/licenses/{id}/revoke": wb.revokeLicense,
 
@@ -678,6 +689,55 @@ func (wb *Web) issueLicenses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 201, out)
+}
+
+// ---- devices ----
+
+func (wb *Web) addDevice(w http.ResponseWriter, r *http.Request) {
+	var req registry.NewDevice
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if sc := Scope(r); sc != "" {
+		req.Customer = sc // customer admins add to their own fleet only
+	}
+	if _, err := wb.Accounts.Customer(r.Context(), req.Customer); err != nil {
+		writeErr(w, 400, fmt.Errorf("customer %q not found", req.Customer))
+		return
+	}
+	out, err := wb.Devices.Add(r.Context(), req, Actor(r))
+	if errors.Is(err, registry.ErrExists) {
+		writeErr(w, 409, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	wb.audit(r, "device.add", out.ID)
+	if wb.OnDeviceAdded != nil {
+		wb.OnDeviceAdded(out)
+	}
+	writeJSON(w, 201, out)
+}
+
+func (wb *Web) removeDevice(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	revoked, err := wb.Devices.Remove(r.Context(), id, Scope(r), Actor(r))
+	if errors.Is(err, registry.ErrNotFound) {
+		writeErr(w, 404, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	wb.audit(r, "device.remove", id)
+	if wb.OnDeviceRemoved != nil {
+		wb.OnDeviceRemoved(id)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "revoked": len(revoked)})
 }
 
 func (wb *Web) revokeLicense(w http.ResponseWriter, r *http.Request) {

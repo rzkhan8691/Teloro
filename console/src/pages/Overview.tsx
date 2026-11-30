@@ -1,5 +1,7 @@
 import { Link } from "react-router-dom";
-import { Campaign, FleetEvent, Overview as O, usePoll, ago, isPlatform } from "../api";
+import { useState } from "react";
+import { Campaign, FleetEvent, Overview as O, usePoll, ago, atLeast, isPlatform } from "../api";
+import { AddDeviceDialog } from "../components/DeviceDialogs";
 import { useSession } from "../session";
 import { BarList, Card, ErrorNote, PageHeader, Pill, ProgressStack, Stat } from "../components/ui";
 
@@ -8,6 +10,7 @@ export default function Overview() {
   const { data: events } = usePoll<FleetEvent[]>("/api/events?limit=200", 5000);
   const { me } = useSession();
   const platform = isPlatform(me);
+  const [adding, setAdding] = useState(false);
   const { data: campaigns } = usePoll<Campaign[]>(platform ? "/api/campaigns" : null, 5000);
   const alerts = (events ?? []).filter((e) => e.level !== "info").slice(0, 8);
   const active = (campaigns ?? []).filter((c) => c.state === "running" || c.state === "paused");
@@ -15,7 +18,15 @@ export default function Overview() {
 
   return (
     <>
-      <PageHeader title="Fleet overview" sub={platform ? "Every device across all customers, updated live." : `Every ${me?.customer?.name ?? ""} device, updated live.`} />
+      <PageHeader
+        title="Fleet overview"
+        sub={platform ? "Every device across all customers, updated live." : `Every ${me?.customer?.name ?? ""} device, updated live.`}
+        actions={<>
+          <Link className="btn" to="/devices">View devices</Link>
+          {atLeast(me, "admin") && <button className="btn primary" onClick={() => setAdding(true)}>+ Add device</button>}
+        </>}
+      />
+      {adding && <AddDeviceDialog onClose={() => setAdding(false)} />}
       <ErrorNote error={error} />
       <div className="stats">
         <Stat label="Devices" value={o?.devices ?? "–"} sub={platform ? `${o?.customers.length ?? 0} customers · ${o?.groups.length ?? 0} groups` : `${o?.groups.length ?? 0} groups`} />

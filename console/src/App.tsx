@@ -2,6 +2,7 @@ import { NavLink, Navigate, Route, Routes } from "react-router-dom";
 import { ReactNode, useState } from "react";
 import { Me, Role, atLeast, isPlatform, useEventStream } from "./api";
 import { useSession } from "./session";
+import { ThemePref, useTheme } from "./theme";
 import Overview from "./pages/Overview";
 import Devices from "./pages/Devices";
 import DeviceDetail from "./pages/DeviceDetail";
@@ -49,6 +50,17 @@ function allowed(me: Me, n: NavItem) {
   if (me.demo && n.real) return false;
   if (n.platform && !isPlatform(me)) return false;
   return !n.min || atLeast(me, n.min);
+}
+
+function ThemeSwitch() {
+  const [pref, setPref] = useTheme();
+  return (
+    <div className="theme-switch" role="group" aria-label="Theme">
+      {(["auto", "light", "dark"] as ThemePref[]).map((t) => (
+        <button key={t} className={pref === t ? "on" : ""} aria-pressed={pref === t} onClick={() => setPref(t)}>{t}</button>
+      ))}
+    </div>
+  );
 }
 
 function UserBox({ me }: { me: Me }) {
@@ -103,6 +115,7 @@ export default function App() {
             <span className={`dot ${live ? "on" : "off"} ${Date.now() - lastEvent < 1500 ? "pulse" : ""}`} />
             {live ? "Live" : "Reconnecting…"}
           </div>
+          <ThemeSwitch />
           <UserBox me={me} />
         </div>
       </aside>

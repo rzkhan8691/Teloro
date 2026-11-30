@@ -50,6 +50,7 @@ import (
 	"github.com/rzkhan8691/teloro/backend/internal/ota"
 	"github.com/rzkhan8691/teloro/backend/internal/otaserve"
 	"github.com/rzkhan8691/teloro/backend/internal/pgstore"
+	"github.com/rzkhan8691/teloro/backend/internal/registry"
 	"github.com/rzkhan8691/teloro/backend/internal/rules"
 	"github.com/rzkhan8691/teloro/backend/internal/telemetry"
 )
@@ -178,7 +179,15 @@ func main() {
 	mux.Handle("/v1/telemetry", &ingest.Handler{Auth: httpAuth, Store: st})
 	otaSrv.Register(mux)
 	web := &console.Web{Accounts: accts, Integrations: outbox, Rules: engine, Licensing: lic,
-		Billing: &billing.Service{Pool: db.Pool}, SecureCookie: env("TELORO_SECURE_COOKIE", "1") == "1"}
+		Billing: &billing.Service{Pool: db.Pool}, Devices: &registry.Service{Pool: db.Pool, Licensing: lic},
+		SecureCookie: env("TELORO_SECURE_COOKIE", "1") == "1"}
+	web.OnDeviceAdded = func(a registry.Added) {
+		bus.Add(fleet.Device{ID: a.ID, Name: a.Name, Customer: a.Customer, Group: a.Group, Site: a.Site,
+			Board: a.Board, ActivationExpires: a.ExpiresAt})
+		registered.Delete(a.ID)
+	}
+	// The revoked token is refused at the device's next publish or request.
+	web.OnDeviceRemoved = bus.Remove
 	ui := &api.Server{Store: fl, History: bus.History, Scope: console.Scope, Actor: console.Actor, Routes: web.Routes()}
 	if dir := os.Getenv("TELORO_CONSOLE_DIR"); dir != "" {
 		ui.Console = os.DirFS(dir)

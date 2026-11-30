@@ -11,6 +11,10 @@ CREATE TABLE IF NOT EXISTS devices (
     last_seen   timestamptz,
     created_at  timestamptz NOT NULL DEFAULT now()
 );
+-- Removed devices keep their row (and all their readings) for history and
+-- export; they are hidden from the fleet and their activations are revoked.
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS decommissioned_at timestamptz;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS decommissioned_by text NOT NULL DEFAULT '';
 
 -- One row per accepted batch: the primary key makes ingestion idempotent
 -- across restarts and across server instances.

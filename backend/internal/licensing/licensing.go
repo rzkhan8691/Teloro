@@ -195,6 +195,19 @@ WHERE token_id=$1 AND ($2 = '' OR customer = $2) AND revoked_at IS NULL`, tokenI
 	return nil
 }
 
+// MarkRevoked adds token IDs revoked elsewhere (e.g. by removing a device)
+// to the cached list, so they are refused at once.
+func (s *Service) MarkRevoked(ids ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.revoked == nil {
+		s.revoked = map[string]bool{}
+	}
+	for _, id := range ids {
+		s.revoked[id] = true
+	}
+}
+
 // Revoked reports whether a token ID is revoked (from the cached list).
 func (s *Service) Revoked(tokenID string) bool {
 	s.mu.RLock()

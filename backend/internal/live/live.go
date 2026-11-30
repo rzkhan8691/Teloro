@@ -28,10 +28,11 @@ type Bridge struct {
 
 	mu        sync.Mutex
 	connected map[string]bool
+	removed   map[string]bool // removed from the console; late traffic must not re-add them
 }
 
 func New(f *fleet.Store, db *pgstore.Store) *Bridge {
-	return &Bridge{Fleet: f, DB: db, connected: map[string]bool{}}
+	return &Bridge{Fleet: f, DB: db, connected: map[string]bool{}, removed: map[string]bool{}}
 }
 
 // Hydrate loads devices and their latest values.
@@ -77,15 +78,45 @@ func (b *Bridge) Hydrate(ctx context.Context) error {
 	return nil
 }
 
-func (b *Bridge) ensure(id string) {
+// ensure adds an unknown device; it reports false for a removed one.
+func (b *Bridge) ensure(id string) bool {
+	b.mu.Lock()
+	gone := b.removed[id]
+	b.mu.Unlock()
+	if gone {
+		return false
+	}
 	if _, ok := b.Fleet.Device(id); !ok {
 		b.Fleet.PutDevice(fleet.Device{ID: id, Name: id})
 	}
+	return true
+}
+
+// Add puts a device added in the console into the live fleet.
+func (b *Bridge) Add(d fleet.Device) {
+	b.mu.Lock()
+	delete(b.removed, d.ID)
+	b.mu.Unlock()
+	if old, ok := b.Fleet.Device(d.ID); ok {
+		d.Vars, d.Online, d.LastSeen, d.Firmware = old.Vars, old.Online, old.LastSeen, old.Firmware
+	}
+	b.Fleet.PutDevice(d)
+}
+
+// Remove takes a device out of the live fleet.
+func (b *Bridge) Remove(id string) {
+	b.mu.Lock()
+	b.removed[id] = true
+	delete(b.connected, id)
+	b.mu.Unlock()
+	b.Fleet.RemoveDevice(id)
 }
 
 // Registered records what the activation token says about a device.
 func (b *Bridge) Registered(id, customer string, expires time.Time) {
-	b.ensure(id)
+	if !b.ensure(id) {
+		return
+	}
 	b.Fleet.UpdateDevice(id, func(d *fleet.Device) {
 		if customer != "" {
 			d.Customer = customer
@@ -101,7 +132,9 @@ func (b *Bridge) Firmware(id, version string) {
 
 // Stored applies a batch that was just stored for the first time.
 func (b *Bridge) Stored(bt telemetry.Batch) {
-	b.ensure(bt.DeviceID)
+	if !b.ensure(bt.DeviceID) {
+		return
+	}
 	now := time.Now()
 	for _, s := range bt.Samples {
 		if s.Num != nil {
@@ -115,7 +148,9 @@ func (b *Bridge) Stored(bt telemetry.Batch) {
 
 // Connected and Disconnected track MQTT sessions.
 func (b *Bridge) Connected(id string) {
-	b.ensure(id)
+	if !b.ensure(id) {
+		return
+	}
 	b.mu.Lock()
 	b.connected[id] = true
 	b.mu.Unlock()

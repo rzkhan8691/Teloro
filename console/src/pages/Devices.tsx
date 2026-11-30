@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { Device, Overview, ago, fmtValue, usePoll } from "../api";
+import { Device, Overview, ago, atLeast, fmtValue, usePoll } from "../api";
+import { AddDeviceDialog, RemoveDeviceDialog } from "../components/DeviceDialogs";
 import { Card, Empty, ErrorNote, OnlineDot, PageHeader, Pill } from "../components/ui";
+import { useSession } from "../session";
 
 const PAGE = 50;
 
@@ -10,7 +12,12 @@ export default function Devices() {
   const q = params.get("q") ?? "", group = params.get("group") ?? "", customer = params.get("customer") ?? "", status = params.get("status") ?? "";
   const [page, setPage] = useState(0);
   const qs = new URLSearchParams({ q, group, customer, status }).toString();
-  const { data: devices, error } = usePoll<Device[]>(`/api/devices?${qs}`, 5000);
+  const { data: devices, error, refresh } = usePoll<Device[]>(`/api/devices?${qs}`, 5000);
+  const { me } = useSession();
+  const admin = atLeast(me, "admin");
+  const [adding, setAdding] = useState(params.get("add") === "1");
+  const [removing, setRemoving] = useState<Device | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
   const { data: o } = usePoll<Overview>("/api/overview", 30000);
   const set = (k: string, v: string) => {
     const p = new URLSearchParams(params);
@@ -24,8 +31,18 @@ export default function Devices() {
 
   return (
     <>
-      <PageHeader title="Devices" sub={devices ? `${rows.length} devices match` : "Loading…"} />
+      <PageHeader
+        title="Devices"
+        sub={devices ? `${rows.length} devices match` : "Loading…"}
+        actions={admin && <button className="btn primary" onClick={() => setAdding(true)}>+ Add device</button>}
+      />
       <ErrorNote error={error} />
+      {msg && <div className="ok-note">{msg}</div>}
+      {adding && <AddDeviceDialog onClose={() => { setAdding(false); if (params.get("add")) set("add", ""); }} onAdded={refresh} />}
+      {removing && (
+        <RemoveDeviceDialog id={removing.id} name={removing.name} onClose={() => setRemoving(null)}
+          onRemoved={() => { setMsg(`${removing.id} removed and its activation revoked.`); refresh(); }} />
+      )}
       <Card>
         <div className="filters">
           <input type="search" placeholder="Search ID, name, site or tag" value={q} onChange={(e) => set("q", e.target.value)} />
@@ -44,7 +61,10 @@ export default function Devices() {
           </select>
         </div>
         {rows.length === 0 && devices ? (
-          <Empty>No devices match these filters.</Empty>
+          <Empty>
+            {q || group || customer || status ? "No devices match these filters." : "No devices yet."}
+            {admin && !(q || group || customer || status) && <div style={{ marginTop: 10 }}><button className="btn primary" onClick={() => setAdding(true)}>+ Add your first device</button></div>}
+          </Empty>
         ) : (
           <div className="table-wrap">
             <table className="table">
@@ -52,6 +72,7 @@ export default function Devices() {
                 <tr>
                   <th></th><th>Device</th><th>Customer · site</th><th>Group</th><th>Latest values</th>
                   <th>Firmware</th><th className="num">Signal</th><th className="num">Buffered</th><th>Last seen</th>
+                  {admin && <th><span className="sr-only">Actions</span></th>}
                 </tr>
               </thead>
               <tbody>
@@ -70,6 +91,7 @@ export default function Devices() {
                     <td className="num">{d.signalDbm} dBm</td>
                     <td className="num">{d.outboxPending > 0 ? <Pill tone="warn">{d.outboxPending}</Pill> : "0"}</td>
                     <td>{d.online ? ago(d.lastSeen) : <span className="muted">{ago(d.lastSeen)}</span>}</td>
+                    {admin && <td className="num"><button className="btn small danger" onClick={() => setRemoving(d)} aria-label={`Remove ${d.id}`}>Remove</button></td>}
                   </tr>
                 ))}
               </tbody>

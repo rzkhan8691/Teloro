@@ -172,6 +172,17 @@ func (s *Store) PutDevice(d Device) {
 	s.devices[d.ID] = &cp
 }
 
+// RemoveDevice drops a device from the live fleet (its history stays in
+// the database).
+func (s *Store) RemoveDevice(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.devices[id]
+	delete(s.devices, id)
+	delete(s.series, id)
+	return ok
+}
+
 func (s *Store) Device(id string) (Device, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

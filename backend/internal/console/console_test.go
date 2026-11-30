@@ -2,20 +2,25 @@ package console
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rzkhan8691/teloro/backend/internal/accounts"
 	"github.com/rzkhan8691/teloro/backend/internal/api"
 	"github.com/rzkhan8691/teloro/backend/internal/billing"
 	"github.com/rzkhan8691/teloro/backend/internal/fleet"
 	"github.com/rzkhan8691/teloro/backend/internal/integrations"
+	"github.com/rzkhan8691/teloro/backend/internal/license"
 	"github.com/rzkhan8691/teloro/backend/internal/licensing"
 	"github.com/rzkhan8691/teloro/backend/internal/pgstore"
+	"github.com/rzkhan8691/teloro/backend/internal/registry"
 	"github.com/rzkhan8691/teloro/backend/internal/rules"
 )
 
@@ -188,5 +193,90 @@ func TestRolesAndCustomerSeparation(t *testing.T) {
 	op.do("POST", "/api/auth/logout", "", true)
 	if code, _ := op.do("GET", "/api/devices", "", false); code != 401 {
 		t.Fatal("session alive after logout")
+	}
+}
+
+func TestAddAndRemoveDevices(t *testing.T) {
+	url := os.Getenv("TELORO_TEST_DB")
+	if url == "" {
+		t.Skip("TELORO_TEST_DB not set")
+	}
+	accounts.HashIterations = 1000
+	ctx := context.Background()
+	db, err := pgstore.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.Pool.Exec(ctx, `TRUNCATE sessions, users, customers, audit_log, activations, devices CASCADE`)
+	acc := &accounts.Service{Pool: db.Pool}
+	acc.EnsureAdmin(ctx, "ops@teloro.io", "long-enough-pw")
+	acc.CreateCustomer(ctx, accounts.Customer{ID: "acme", Name: "Acme"})
+	acc.CreateCustomer(ctx, accounts.Customer{ID: "globex", Name: "Globex"})
+	acc.CreateUser(ctx, accounts.User{Email: "admin@acme.com", Role: accounts.Admin, Customer: "acme"}, "long-enough-pw")
+	acc.CreateUser(ctx, accounts.User{Email: "op@acme.com", Role: accounts.Operator, Customer: "acme"}, "long-enough-pw")
+	acc.CreateUser(ctx, accounts.User{Email: "admin@globex.com", Role: accounts.Admin, Customer: "globex"}, "long-enough-pw")
+
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	lic := &licensing.Service{Pool: db.Pool, Key: priv}
+	fl := fleet.NewStore()
+	web := &Web{Accounts: acc, Licensing: lic, Devices: &registry.Service{Pool: db.Pool, Licensing: lic}}
+	web.OnDeviceAdded = func(a registry.Added) { fl.PutDevice(fleet.Device{ID: a.ID, Name: a.Name, Customer: a.Customer, Group: a.Group}) }
+	web.OnDeviceRemoved = func(id string) { fl.RemoveDevice(id) }
+	ui := &api.Server{Store: fl, Scope: Scope, Actor: Actor, Routes: web.Routes()}
+	srv := httptest.NewServer(web.Middleware(ui.Handler()))
+	defer srv.Close()
+	anon := &client{t: t, srv: srv}
+	admin, op, globex := anon.login("admin@acme.com"), anon.login("op@acme.com"), anon.login("admin@globex.com")
+
+	dev := `{"id":"PUMP-77","name":"Pump 77","group":"Pumps","site":"North","customer":"globex"}`
+	if code, _ := op.do("POST", "/api/devices", dev, true); code != 403 {
+		t.Fatal("operator added a device (admin only)")
+	}
+	code, body := admin.do("POST", "/api/devices", dev, true)
+	var added registry.Added
+	json.Unmarshal([]byte(body), &added)
+	if code != 201 || added.Customer != "acme" || added.Token == "" {
+		t.Fatalf("add: %d %s (customer must be forced to acme, token issued)", code, body)
+	}
+	c, err := license.Verify(pub, added.Token, time.Now(), 0)
+	if err != nil || c.Subject != "PUMP-77" || c.Customer != "acme" {
+		t.Fatalf("token %+v %v", c, err)
+	}
+	if code, _ := admin.do("POST", "/api/devices", dev, true); code != 409 {
+		t.Fatal("duplicate device accepted")
+	}
+	if _, body := admin.do("GET", "/api/devices/PUMP-77", "", false); !strings.Contains(body, "Pump 77") {
+		t.Fatalf("device not in the live fleet: %s", body)
+	}
+	if code, _ := globex.do("DELETE", "/api/devices/PUMP-77", "", true); code != 404 {
+		t.Fatal("globex removed acme's device")
+	}
+	if code, body := admin.do("DELETE", "/api/devices/PUMP-77", "", true); code != 200 || !strings.Contains(body, `"revoked":1`) {
+		t.Fatalf("remove: %d %s", code, body)
+	}
+	if !lic.Revoked(c.TokenID) {
+		t.Fatal("activation still accepted after removal")
+	}
+	if code, _ := admin.do("GET", "/api/devices/PUMP-77", "", false); code != 404 {
+		t.Fatal("removed device still listed")
+	}
+	if devs, _ := db.Devices(ctx); len(devs) != 0 {
+		t.Fatalf("removed device returns after restart: %+v", devs)
+	}
+	var rows int
+	db.Pool.QueryRow(ctx, `SELECT count(*) FROM devices WHERE id='PUMP-77'`).Scan(&rows)
+	if rows != 1 {
+		t.Fatal("device row (history) was deleted")
+	}
+	// Adding it again issues a fresh activation and brings it back.
+	if code, body := admin.do("POST", "/api/devices", dev, true); code != 201 {
+		t.Fatalf("re-add: %d %s", code, body)
+	}
+	if devs, _ := db.Devices(ctx); len(devs) != 1 || devs[0].Name != "Pump 77" {
+		t.Fatalf("re-added: %+v", devs)
+	}
+	if _, body := admin.do("GET", "/api/audit", "", false); !strings.Contains(body, "device.remove") {
+		t.Fatal("removal not audited")
 	}
 }

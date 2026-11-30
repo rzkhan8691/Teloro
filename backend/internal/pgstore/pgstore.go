@@ -106,10 +106,11 @@ ON CONFLICT (id) DO UPDATE SET
 	return err
 }
 
-// Devices lists the registry.
+// Devices lists the registry (removed devices are left out).
 func (s *Store) Devices(ctx context.Context) ([]Device, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT id, customer, grp, name, site, board, firmware,
-	  COALESCE(activation_expires, 'epoch'), last_seen FROM devices ORDER BY id`)
+	  COALESCE(activation_expires, 'epoch'), last_seen FROM devices
+	  WHERE decommissioned_at IS NULL ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}

@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
-import { Device, FleetEvent, Point, ago, api, fmtUptime, fmtValue, post, usePoll } from "../api";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { Device, FleetEvent, Point, ago, api, atLeast, fmtUptime, fmtValue, post, usePoll } from "../api";
+import { RemoveDeviceDialog } from "../components/DeviceDialogs";
+import { useSession } from "../session";
 import { Card, ErrorNote, LineChart, OnlineDot, PageHeader, Pill, Sparkline } from "../components/ui";
 
 function VarCard({ id, name, value, selected, onSelect }: { id: string; name: string; value: Device["vars"][string]; selected: boolean; onSelect: () => void }) {
@@ -21,6 +23,9 @@ export default function DeviceDetail() {
   const [sel, setSel] = useState<string | null>(null);
   const [series, setSeries] = useState<Point[]>([]);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const { me } = useSession();
+  const navigate = useNavigate();
   const vars = d ? Object.keys(d.vars).sort() : [];
   const current = sel ?? vars[0] ?? null;
 
@@ -54,12 +59,16 @@ export default function DeviceDetail() {
       <PageHeader
         title={d.name}
         sub={<><OnlineDot online={d.online} /> {d.online ? "Online" : `Offline, last seen ${ago(d.lastSeen)}`} · {d.id} · {d.customer}, {d.site}</>}
-        actions={d.functions.map((f) => (
-          <button key={f} className="btn" disabled={!d.online} onClick={() => call(f)} title={d.online ? `Call ${f}` : "Device is offline"}>
-            {f.replace("_", " ")}
-          </button>
-        ))}
+        actions={<>
+          {d.functions.map((f) => (
+            <button key={f} className="btn" disabled={!d.online} onClick={() => call(f)} title={d.online ? `Call ${f}` : "Device is offline"}>
+              {f.replace("_", " ")}
+            </button>
+          ))}
+          {atLeast(me, "admin") && <button className="btn danger" onClick={() => setRemoving(true)}>Remove device</button>}
+        </>}
       />
+      {removing && <RemoveDeviceDialog id={d.id} name={d.name} onClose={() => setRemoving(false)} onRemoved={() => navigate("/devices", { replace: true })} />}
       {msg && <div className={msg.ok ? "ok-note" : "error-note"}>{msg.text}</div>}
 
       <div className="grid-detail">

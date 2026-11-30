@@ -83,6 +83,8 @@ func (s *Server) Handler() http.Handler {
 	h("GET /api/devices/{id}/series/{var}", s.series)
 	h("GET /api/devices/{id}/events", s.deviceEvents)
 	h("POST /api/devices/{id}/functions/{fn}", s.callFunction)
+	h("POST /api/devices", s.addDevice)
+	h("DELETE /api/devices/{id}", s.removeDevice)
 	h("GET /api/events", s.events)
 	h("GET /api/stream", s.stream)
 	h("GET /api/firmware", s.firmware)
@@ -160,6 +162,40 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request) {
 		ds = []fleet.Device{}
 	}
 	writeJSON(w, 200, ds)
+}
+
+// addDevice and removeDevice serve the demo fleet; teloro-server replaces
+// them with versions that issue and revoke activations in PostgreSQL.
+func (s *Server) addDevice(w http.ResponseWriter, r *http.Request) {
+	var d fleet.Device
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&d); err != nil || d.ID == "" {
+		writeErr(w, 400, fmt.Errorf("device ID is required"))
+		return
+	}
+	if sc := s.scope(r); sc != "" {
+		d.Customer = sc
+	}
+	if _, ok := s.Store.Device(d.ID); ok {
+		writeErr(w, 409, fmt.Errorf("a device with this ID is already in the fleet"))
+		return
+	}
+	if d.Name == "" {
+		d.Name = d.ID
+	}
+	d.ActivationExpires = time.Now().AddDate(5, 0, 0)
+	s.Store.PutDevice(d)
+	s.Store.Audit(s.actor(r), "device.add", d.ID)
+	writeJSON(w, 201, map[string]any{"id": d.ID, "name": d.Name, "customer": d.Customer, "group": d.Group,
+		"site": d.Site, "expiresAt": d.ActivationExpires, "note": "Demo server: no activation token is issued."})
+}
+
+func (s *Server) removeDevice(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.visible(r, r.PathValue("id")); !ok || !s.Store.RemoveDevice(r.PathValue("id")) {
+		writeErr(w, 404, fmt.Errorf("device not found"))
+		return
+	}
+	s.Store.Audit(s.actor(r), "device.remove", r.PathValue("id"))
+	writeJSON(w, 200, map[string]any{"ok": true, "revoked": 0})
 }
 
 func (s *Server) device(w http.ResponseWriter, r *http.Request) {

@@ -270,6 +270,7 @@ class HttpErr extends Error { constructor(public status: number, msg: string) { 
 const rank: Record<Role, number> = { viewer: 1, operator: 2, admin: 3 };
 function requirement(method: string, p: string): [Role, boolean] {
   const read = method === "GET";
+  if (!read && (p === "/api/devices" || (method === "DELETE" && p.startsWith("/api/devices/")))) return ["admin", false];
   if (p.startsWith("/api/customers")) return [read ? "viewer" : "admin", true];
   if (p.startsWith("/api/firmware") || p.startsWith("/api/campaigns")) return [read ? "viewer" : "operator", true];
   if (p === "/api/licenses/issue") return ["admin", true];
@@ -353,6 +354,26 @@ function handle(method: string, url: URL, body: Body): unknown {
         (!status || (status === "online") === d.online));
     }
     case "POST devices": {
+      if (!seg[1]) {
+        const id = String(body.id ?? "").trim();
+        if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(id)) throw new HttpErr(400, "device ID: 1-64 letters, digits, '-', '_', '.' or ':', starting with a letter or digit");
+        const customer = actor.customer || String(body.customer ?? "");
+        if (!customers.some((c) => c.id === customer)) throw new HttpErr(400, "choose a customer");
+        if (byId.has(id)) throw new HttpErr(409, "a device with this ID is already in the fleet");
+        const years = Number(body.years) || 5;
+        const exp = iso(now() + years * 365 * DAY);
+        const nd: Device = {
+          id, name: String(body.name || id), customer, group: String(body.group ?? ""), site: String(body.site ?? ""), tags: [],
+          board: String(body.board || "ESP32-S3"), firmware: "", online: false, lastSeen: iso(now()), signalDbm: 0, uptimeSec: 0,
+          outboxPending: 0, activationExpires: exp, lat: 0, lon: 0, vars: {}, functions: ["reboot", "identify"],
+        };
+        devices.push(nd); devices.sort((a, b) => a.id.localeCompare(b.id)); byId.set(id, nd);
+        activations.push({ tokenId: `${id}-t${now()}`, deviceId: id, customer, plan: "standard", issuedAt: iso(now()), expiresAt: exp, issuedBy: actor.email, status: "active", daysLeft: 0 });
+        emit({ deviceId: id, customer, name: "device.added", data: `added by ${actor.email}; waiting for first connection`, level: "info" });
+        log("device.add", id, customer);
+        const token = "eyJrIjoiZGV2aWNlIiwic3ViIjoi" + btoa(id).replace(/=+$/, "") + ".preview-only-token-" + Math.floor(rand() * 1e9).toString(36);
+        return { id, name: nd.name, customer, group: nd.group, site: nd.site, board: nd.board, token, tokenId: `${id}-t`, expiresAt: exp };
+      }
       const d = byId.get(seg[1]);
       if (!d) throw new HttpErr(404, "device not found");
       owned(d.customer);
@@ -360,6 +381,17 @@ function handle(method: string, url: URL, body: Body): unknown {
       emit({ deviceId: d.id, customer: d.customer, name: `function.${seg[3]}`, data: `called by ${actor.email}; device returned 0`, level: "info" });
       log("device.function", `${d.id} ${seg[3]}`, d.customer);
       return { result: 0 };
+    }
+    case "DELETE devices": {
+      const d = byId.get(decodeURIComponent(seg[1]));
+      if (!d || (actor.customer && d.customer !== actor.customer)) throw new HttpErr(404, "device not found");
+      devices.splice(devices.indexOf(d), 1); byId.delete(d.id);
+      let revoked = 0;
+      for (const a of activations) if (a.deviceId === d.id && !a.revokedAt) { a.revokedAt = iso(now()); a.revokedBy = actor.email; revoked++; }
+      for (const c of camps) c.status.delete(d.id);
+      emit({ deviceId: d.id, customer: d.customer, name: "device.removed", data: `removed by ${actor.email}; activation revoked`, level: "warn" });
+      log("device.remove", d.id, d.customer);
+      return { ok: true, revoked };
     }
     case "GET events": return mine(events).slice(0, +(q.get("limit") ?? 100));
     case "GET firmware": return firmware;
