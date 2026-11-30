@@ -1,4 +1,4 @@
-import { ReactNode, useMemo, useState } from "react";
+import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { Point } from "../api";
 
 export function Card({ title, actions, children, className = "" }: { title?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
@@ -173,5 +173,65 @@ export function LineChart({ points, unit, height = 240, limit }: { points: Point
         </div>
       )}
     </div>
+  );
+}
+
+/** A modal dialog. Escape or the backdrop closes it. */
+export function Dialog({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    const first = ref.current?.querySelector<HTMLElement>("input, select, textarea, button:not(.dialog-x)");
+    first?.focus();
+    const key = (e: KeyboardEvent) => e.key === "Escape" && close.current();
+    window.addEventListener("keydown", key);
+    return () => { window.removeEventListener("keydown", key); prev?.focus?.(); };
+  }, []);
+  return (
+    <div className="dialog-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className={`dialog ${wide ? "wide" : ""}`} role="dialog" aria-modal="true" aria-label={title} ref={ref}>
+        <div className="dialog-head">
+          <h2>{title}</h2>
+          <button className="dialog-x" aria-label="Close" onClick={onClose}>×</button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** Asks before a step that cannot be undone; optionally the user types a word to confirm. */
+export function ConfirmDialog({ title, children, confirmLabel, typeToConfirm, onConfirm, onClose }: {
+  title: string; children: ReactNode; confirmLabel: string; typeToConfirm?: string;
+  onConfirm: () => Promise<unknown>; onClose: () => void;
+}) {
+  const [typed, setTyped] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const ready = !typeToConfirm || typed.trim() === typeToConfirm;
+  const go = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!ready) return;
+    setBusy(true); setErr(null);
+    try { await onConfirm(); onClose(); } catch (x) { setErr((x as Error).message); setBusy(false); }
+  };
+  return (
+    <Dialog title={title} onClose={onClose}>
+      <form className="form" onSubmit={go}>
+        <div className="dialog-body">{children}</div>
+        {typeToConfirm && (
+          <label><span>Type <code>{typeToConfirm}</code> to confirm</span>
+            <input value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" spellCheck={false} />
+          </label>
+        )}
+        {err && <div className="error-note">{err}</div>}
+        <div className="row-gap end">
+          <button type="button" className="btn" onClick={onClose}>Cancel</button>
+          <button type="submit" className="btn danger-solid" disabled={!ready || busy}>{busy ? "Working…" : confirmLabel}</button>
+        </div>
+      </form>
+    </Dialog>
   );
 }

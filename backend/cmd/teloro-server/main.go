@@ -9,7 +9,11 @@
 //	TELORO_ADDR           HTTP listen address (default :8080): /v1 device API, /api console API
 //	TELORO_MQTT_ADDR      MQTT listen address (default :1883; "off" disables)
 //	TELORO_CONSOLE_DIR    built console (console/dist), optional
-//	INFLUX_URL, INFLUX_ORG, INFLUX_BUCKET, INFLUX_TOKEN   optional forwarding
+//	TELORO_ADMIN_EMAIL, TELORO_ADMIN_PASSWORD   first platform admin (created when there are no users;
+//	                      without them a one-time password is printed to the log)
+//	TELORO_LICENSE_KEY    optional file with the hex Ed25519 private key: lets platform admins issue
+//	                      activations from the console (production: keep it in KMS and issue offline)
+//	TELORO_SECURE_COOKIE  1 when the console is served over HTTPS (default 1; set 0 for local http)
 //	TELORO_OTA_MANIFEST, TELORO_OTA_IMAGE, TELORO_OTA_DEVICES, TELORO_OTA_CANARY, TELORO_OTA_MAXFAIL
 //	                      optional: start a campaign; an active campaign is restored from the database on restart
 package main
@@ -32,25 +36,32 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rzkhan8691/teloro/backend/internal/accounts"
 	"github.com/rzkhan8691/teloro/backend/internal/api"
+	"github.com/rzkhan8691/teloro/backend/internal/billing"
+	"github.com/rzkhan8691/teloro/backend/internal/console"
 	"github.com/rzkhan8691/teloro/backend/internal/fleet"
-	"github.com/rzkhan8691/teloro/backend/internal/influx"
 	"github.com/rzkhan8691/teloro/backend/internal/ingest"
+	"github.com/rzkhan8691/teloro/backend/internal/integrations"
 	"github.com/rzkhan8691/teloro/backend/internal/license"
+	"github.com/rzkhan8691/teloro/backend/internal/licensing"
 	"github.com/rzkhan8691/teloro/backend/internal/live"
 	"github.com/rzkhan8691/teloro/backend/internal/mqttgw"
 	"github.com/rzkhan8691/teloro/backend/internal/ota"
 	"github.com/rzkhan8691/teloro/backend/internal/otaserve"
 	"github.com/rzkhan8691/teloro/backend/internal/pgstore"
+	"github.com/rzkhan8691/teloro/backend/internal/registry"
+	"github.com/rzkhan8691/teloro/backend/internal/rules"
 	"github.com/rzkhan8691/teloro/backend/internal/telemetry"
 )
 
-// storer stores in PostgreSQL, then fans a new batch out to the console
-// and InfluxDB. The ack depends only on the database write.
+// storer stores in PostgreSQL (which also queues InfluxDB forwarding in the
+// same transaction), then updates the console and evaluates alert rules.
+// The ack depends only on the database write.
 type storer struct {
-	db  *pgstore.Store
-	bus *live.Bridge
-	fwd *influx.Writer
+	db    *pgstore.Store
+	bus   *live.Bridge
+	rules *rules.Engine
 }
 
 func (s storer) Store(ctx context.Context, b telemetry.Batch) (bool, uint64, error) {
@@ -61,15 +72,7 @@ func (s storer) Store(ctx context.Context, b telemetry.Batch) (bool, uint64, err
 	}
 	if !dup {
 		s.bus.Stored(b)
-		if s.fwd != nil {
-			go func() {
-				c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				if err := s.fwd.Write(c, b); err != nil {
-					log.Printf("influx %s/%d: %v", b.DeviceID, b.Seq, err)
-				}
-			}()
-		}
+		s.rules.Observe(ctx, b, s.bus.Customer(b.DeviceID))
 	}
 	return dup, wm, nil
 }
@@ -103,16 +106,35 @@ func main() {
 	if err := bus.Hydrate(ctx); err != nil {
 		log.Fatalf("load fleet: %v", err)
 	}
-	var fwd *influx.Writer
-	if u := os.Getenv("INFLUX_URL"); u != "" {
-		fwd = &influx.Writer{Cfg: influx.Config{URL: u, Org: os.Getenv("INFLUX_ORG"), Bucket: os.Getenv("INFLUX_BUCKET"), Token: os.Getenv("INFLUX_TOKEN")}}
+	outbox := &integrations.Service{Pool: db.Pool}
+	bus.Sink = outbox.Emit
+	go outbox.Run(ctx, time.Second)
+	engine := rules.New(db.Pool, bus.Emit)
+	if err := engine.Load(ctx); err != nil {
+		log.Fatalf("load rules: %v", err)
 	}
-	st := storer{db: db, bus: bus, fwd: fwd}
+	lic := &licensing.Service{Pool: db.Pool}
+	if kp := os.Getenv("TELORO_LICENSE_KEY"); kp != "" {
+		k, err := os.ReadFile(kp)
+		key, err2 := hex.DecodeString(strings.TrimSpace(string(k)))
+		if err != nil || err2 != nil || len(key) != ed25519.PrivateKeySize {
+			log.Fatal("TELORO_LICENSE_KEY must be a file with a hex Ed25519 private key")
+		}
+		lic.Key = key
+	}
+	if err := lic.Refresh(ctx); err != nil {
+		log.Fatalf("load revocations: %v", err)
+	}
+	accts := &accounts.Service{Pool: db.Pool}
+	if err := bootstrapAdmin(ctx, accts); err != nil {
+		log.Fatalf("admin: %v", err)
+	}
+	st := storer{db: db, bus: bus, rules: engine}
 
 	var registered sync.Map
 	verify := func(tok string) (string, bool) {
 		c, err := license.Verify(pub, tok, time.Now(), 0)
-		if err != nil || c.Kind != license.KindDevice {
+		if err != nil || c.Kind != license.KindDevice || lic.Revoked(c.TokenID) {
 			return "", false
 		}
 		// The activation token carries the customer and the 5-year expiry:
@@ -120,6 +142,7 @@ func main() {
 		if _, seen := registered.LoadOrStore(c.Subject, true); !seen {
 			rc, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			db.UpsertDevice(rc, pgstore.Device{ID: c.Subject, Customer: c.Customer, ActivationExpires: c.ExpiresAt})
+			lic.Record(rc, c)
 			cancel()
 			bus.Registered(c.Subject, c.Customer, c.ExpiresAt)
 		}
@@ -155,11 +178,21 @@ func main() {
 	mux := http.NewServeMux()
 	mux.Handle("/v1/telemetry", &ingest.Handler{Auth: httpAuth, Store: st})
 	otaSrv.Register(mux)
-	console := &api.Server{Store: fl, History: bus.History}
-	if dir := os.Getenv("TELORO_CONSOLE_DIR"); dir != "" {
-		console.Console = os.DirFS(dir)
+	web := &console.Web{Accounts: accts, Integrations: outbox, Rules: engine, Licensing: lic,
+		Billing: &billing.Service{Pool: db.Pool}, Devices: &registry.Service{Pool: db.Pool, Licensing: lic},
+		SecureCookie: env("TELORO_SECURE_COOKIE", "1") == "1"}
+	web.OnDeviceAdded = func(a registry.Added) {
+		bus.Add(fleet.Device{ID: a.ID, Name: a.Name, Customer: a.Customer, Group: a.Group, Site: a.Site,
+			Board: a.Board, ActivationExpires: a.ExpiresAt})
+		registered.Delete(a.ID)
 	}
-	mux.Handle("/", console.Handler())
+	// The revoked token is refused at the device's next publish or request.
+	web.OnDeviceRemoved = bus.Remove
+	ui := &api.Server{Store: fl, History: bus.History, Scope: console.Scope, Actor: console.Actor, Routes: web.Routes()}
+	if dir := os.Getenv("TELORO_CONSOLE_DIR"); dir != "" {
+		ui.Console = os.DirFS(dir)
+	}
+	mux.Handle("/", web.Middleware(ui.Handler()))
 	hs := &http.Server{Addr: env("TELORO_ADDR", ":8080"), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		log.Printf("HTTP on %s", hs.Addr)
@@ -200,6 +233,9 @@ func main() {
 			return
 		case now := <-tick.C:
 			bus.Sweep(now)
+			engine.CheckOffline(ctx, bus.States())
+			lic.Refresh(ctx)
+			engine.Load(ctx) // picks up rule edits made on other instances
 		case now := <-day.C:
 			db.EnsurePartitions(ctx, now)
 		}
@@ -275,6 +311,28 @@ func setupCampaign(ctx context.Context, db *pgstore.Store, s *otaserve.Server) (
 	}
 	log.Printf("OTA campaign %s: %s (%d bytes) to %d devices, canary %d%%", id, ver, len(img), len(devices), canary)
 	return id, nil
+}
+
+func bootstrapAdmin(ctx context.Context, a *accounts.Service) error {
+	email, pw := os.Getenv("TELORO_ADMIN_EMAIL"), os.Getenv("TELORO_ADMIN_PASSWORD")
+	generated := false
+	if email == "" {
+		email = "admin@teloro.local"
+	}
+	if pw == "" {
+		b := make([]byte, 12)
+		rand.Read(b)
+		pw, generated = hex.EncodeToString(b), true
+	}
+	created, err := a.EnsureAdmin(ctx, email, pw)
+	if created {
+		if generated {
+			log.Printf("created platform admin %s with one-time password %s (change it after signing in)", email, pw)
+		} else {
+			log.Printf("created platform admin %s", email)
+		}
+	}
+	return err
 }
 
 func newID() string {

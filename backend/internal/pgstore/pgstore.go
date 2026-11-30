@@ -106,10 +106,11 @@ ON CONFLICT (id) DO UPDATE SET
 	return err
 }
 
-// Devices lists the registry.
+// Devices lists the registry (removed devices are left out).
 func (s *Store) Devices(ctx context.Context) ([]Device, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT id, customer, grp, name, site, board, firmware,
-	  COALESCE(activation_expires, 'epoch'), last_seen FROM devices ORDER BY id`)
+	  COALESCE(activation_expires, 'epoch'), last_seen FROM devices
+	  WHERE decommissioned_at IS NULL ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -156,6 +157,12 @@ WHERE latest.t <= EXCLUDED.t`, b.DeviceID, sm.Name, sm.Time, sm.Num, sm.Bool, sm
 	}
 	batch.Queue(`INSERT INTO devices (id, last_seen) VALUES ($1, now())
 ON CONFLICT (id) DO UPDATE SET last_seen = now()`, b.DeviceID)
+	// Forwarding to the customer's InfluxDB goes through the outbox, in this
+	// same transaction: stored data is always forwarded, even after outages.
+	payload, _ := json.Marshal(b)
+	batch.Queue(`INSERT INTO deliveries (integration_id, event, payload)
+SELECT i.id, 'telemetry', $2 FROM integrations i JOIN devices d ON d.id = $1
+WHERE i.kind = 'influxdb' AND i.enabled AND (i.customer = '' OR i.customer = d.customer)`, b.DeviceID, payload)
 	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
 		return false, err
 	}

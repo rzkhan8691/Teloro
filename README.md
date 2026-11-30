@@ -18,6 +18,11 @@ Plan: [Architecture and Plan](https://claude.ai/artifact/DBbHnV64XDcKSUx6ijZL9o)
 | `backend/internal/pgstore` | PostgreSQL storage: registry, exactly-once batches, monthly-partitioned readings, OTA campaign state |
 | `backend/internal/mqttgw` | Embedded MQTT gateway: activation-token login, per-device topics, ack after the database write |
 | `backend/internal/live` | Feeds the console from real device traffic (rebuilt from PostgreSQL on start) |
+| `backend/internal/integrations` | Webhooks and InfluxDB links with a PostgreSQL delivery queue (retries, survives outages) |
+| `backend/internal/rules` | Alert rules (thresholds, offline) and alerts, sent to webhooks as `alert.fired` / `alert.resolved` |
+| `backend/internal/accounts` | Customers, users, roles (admin / operator / viewer), sign-in sessions, audit log |
+| `backend/internal/licensing`, `billing` | Issue / revoke 5-year activations; yearly subscriptions and invoices |
+| `backend/internal/console` | Console sign-in, role checks and per-customer data separation |
 | `backend/cmd/teloro-server` | Production service: MQTT + HTTPS ingest, OTA, console API, backed by PostgreSQL |
 | `backend/cmd/teloro-ingest` | Database-free ingest server for local dev and the HTTP fleet tests |
 | `backend/cmd/teloro-license` | Key generation and token issuing CLI |
@@ -48,6 +53,20 @@ TELORO_LICENSE_PUB=$(cat keys/license.pub) TELORO_DB_URL=postgres://teloro@local
 #   publish  teloro/v1/{id}/telemetry   batch JSON, QoS 1
 #   receive  teloro/v1/{id}/ack         {"ack":N} once stored in PostgreSQL
 # HTTP on :8080: /v1/telemetry, /v1/ota/*, console API /api/*
+# First start creates a platform admin (TELORO_ADMIN_EMAIL / TELORO_ADMIN_PASSWORD,
+# or a one-time password printed to the log). Set TELORO_SECURE_COOKIE=0 for local http.
+```
+
+Viewing the console:
+
+```sh
+# 1. Clickable preview, no server: one HTML file with a simulated 120-device fleet
+cd console && npm ci && npm run build:preview    # open console/dist-preview/index.html
+# 2. Real console against the full server
+npm run build                                    # then start teloro-server with
+TELORO_CONSOLE_DIR=$PWD/dist TELORO_SECURE_COOKIE=0 TELORO_ADMIN_EMAIL=you@example.com \
+  TELORO_ADMIN_PASSWORD=change-me-please ...      # plus the variables above; open http://localhost:8080
+# 3. Live-reload development: go run ./backend/cmd/teloro-api (demo fleet on :8090), then npm run dev
 ```
 
 Firmware SDK tests:
@@ -62,5 +81,7 @@ TELORO_TEST_DB=postgres://... firmware/scripts/fleet-mqtt-test.sh build 500 outa
 
 Done: firmware SDK with HTTP and MQTT uplinks, signed A/B OTA, 500-device
 simulator, MQTT gateway, PostgreSQL storage, OTA campaigns that survive a
-restart, console. Next: a durable outbox for InfluxDB and webhook fan-out,
-console sign-in and roles, Terraform for AWS, and bring-up on the boards.
+restart, console with sign-in, roles and per-customer separation, webhooks and
+InfluxDB links with a durable delivery queue, alert rules, licensing and billing.
+Next: wiring console-created OTA campaigns to the device OTA service, SSO,
+payment-provider integration, Terraform for AWS, and bring-up on the boards.

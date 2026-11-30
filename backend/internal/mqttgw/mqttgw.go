@@ -19,6 +19,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	mqtt "github.com/mochi-mqtt/server/v2"
@@ -58,7 +59,7 @@ func New(cfg Config) (*Gateway, error) {
 		cfg.Logger = slog.New(slog.NewTextHandler(nopWriter{}, nil))
 	}
 	s := mqtt.New(&mqtt.Options{InlineClient: true, Logger: cfg.Logger})
-	h := &hook{cfg: cfg, srv: s}
+	h := &hook{cfg: cfg, srv: s, tokens: map[*mqtt.Client]string{}}
 	if err := s.AddHook(h, nil); err != nil {
 		return nil, err
 	}
@@ -85,6 +86,9 @@ type hook struct {
 	mqtt.HookBase
 	cfg Config
 	srv *mqtt.Server
+
+	mu     sync.Mutex
+	tokens map[*mqtt.Client]string // credentials, re-checked on every publish
 }
 
 func (h *hook) ID() string { return "teloro-devices" }
@@ -99,7 +103,13 @@ func (h *hook) OnConnectAuthenticate(cl *mqtt.Client, pk packets.Packet) bool {
 	dev, ok := h.cfg.Auth(user, string(pk.Connect.Password))
 	// The client ID must be the device ID, so a reconnect takes over the
 	// device's previous session instead of running beside it.
-	return ok && dev == user && user != "" && cl.ID == user && !strings.ContainsAny(user, "/+#")
+	ok = ok && dev == user && user != "" && cl.ID == user && !strings.ContainsAny(user, "/+#")
+	if ok {
+		h.mu.Lock()
+		h.tokens[cl] = string(pk.Connect.Password)
+		h.mu.Unlock()
+	}
+	return ok
 }
 
 func (h *hook) OnSessionEstablished(cl *mqtt.Client, pk packets.Packet) {
@@ -109,6 +119,9 @@ func (h *hook) OnSessionEstablished(cl *mqtt.Client, pk packets.Packet) {
 }
 
 func (h *hook) OnDisconnect(cl *mqtt.Client, err error, expire bool) {
+	h.mu.Lock()
+	delete(h.tokens, cl)
+	h.mu.Unlock()
 	if h.cfg.OnDisconnect == nil || cl.Net.Inline {
 		return
 	}
@@ -139,6 +152,14 @@ func (h *hook) OnPublish(cl *mqtt.Client, pk packets.Packet) (packets.Packet, er
 	}
 	dev := string(cl.Properties.Username)
 	if pk.TopicName != prefix+dev+"/telemetry" {
+		return pk, packets.ErrRejectPacket
+	}
+	// An activation can be revoked, or expire, while the session is open.
+	h.mu.Lock()
+	tok := h.tokens[cl]
+	h.mu.Unlock()
+	if d, ok := h.cfg.Auth(dev, tok); !ok || d != dev {
+		h.srv.DisconnectClient(cl, packets.ErrNotAuthorized)
 		return pk, packets.ErrRejectPacket
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.StoreTimeout)

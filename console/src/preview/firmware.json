@@ -1,0 +1,29 @@
+[
+ {
+  "version": "2.3.1",
+  "group": "Pump controllers",
+  "notes": "Current production release",
+  "sizeBytes": 657318,
+  "sha256": "f1a2012b7f016a8fd3dba08d12fb375857d65c06b93035db7586b3be37f2ea2b",
+  "uploadedAt": "2026-09-28T16:22:22.913099811Z",
+  "uploadedBy": "release-bot"
+ },
+ {
+  "version": "1.8.0",
+  "group": "Flow meters",
+  "notes": "Current production release",
+  "sizeBytes": 651101,
+  "sha256": "b706ade5c498b230337bf80352f3f28c2b1bc238ef7786ac27ea41f34695dc65",
+  "uploadedAt": "2026-09-28T16:22:22.913099811Z",
+  "uploadedBy": "release-bot"
+ },
+ {
+  "version": "3.0.2",
+  "group": "Cold rooms",
+  "notes": "Current production release",
+  "sizeBytes": 792302,
+  "sha256": "d8a8e9d87ca721cac46447d8e8ee4285b50524fb7ec1c010f8ff8d8d6e8b62b9",
+  "uploadedAt": "2026-09-28T16:22:22.913099811Z",
+  "uploadedBy": "release-bot"
+ }
+]

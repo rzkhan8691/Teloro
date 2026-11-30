@@ -1,0 +1,8 @@
+.pv-box, .pv-tab { position: fixed; right: 16px; bottom: 16px; z-index: 50; font-size: 13px; background: #10231f; color: #e6f2ef; border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.25); }
+.pv-tab { border: 0; padding: 8px 14px; cursor: pointer; }
+.pv-box { width: 280px; padding: 12px 14px; }
+.pv-box p { margin: 6px 0; color: #b5cbc6; line-height: 1.4; }
+.pv-box label { display: grid; gap: 4px; margin-top: 8px; }
+.pv-box select { width: 100%; padding: 6px; border-radius: 6px; border: 0; }
+.pv-head { display: flex; justify-content: space-between; align-items: center; }
+.pv-head .linkbtn { color: #8fd5c7; }
